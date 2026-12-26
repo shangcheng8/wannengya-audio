@@ -400,3 +400,35 @@ float ProcessTap::gain() const noexcept
 {
     return impl->gain.load(std::memory_order_relaxed);
 }
+
+void ProcessTap::refreshFormat()
+{
+    if (impl->tapID == kAudioObjectUnknown)
+        return;
+
+    AudioObjectPropertyAddress formatAddress {
+        kAudioTapPropertyFormat,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+
+    AudioStreamBasicDescription format {};
+    UInt32 size = sizeof(format);
+
+    if (AudioObjectGetPropertyData(impl->tapID, &formatAddress, 0, nullptr, &size, &format) != noErr)
+        return;
+
+    if (format.mSampleRate <= 0.0 || format.mChannelsPerFrame != 2
+        || (format.mFormatFlags & kAudioFormatFlagIsFloat) == 0 || format.mBitsPerChannel != 32)
+        return;
+
+    if (std::abs(format.mSampleRate - impl->format.mSampleRate) <= 0.5)
+        return;
+
+    impl->format = format;
+
+    if (impl->ring != nullptr)
+        impl->ring->setSampleRate(static_cast<uint32_t>(std::llround(format.mSampleRate)));
+
+    NSLog(@"wannengya: tap rate changed to %.0f Hz", format.mSampleRate);
+}

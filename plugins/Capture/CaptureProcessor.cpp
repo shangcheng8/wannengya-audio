@@ -189,11 +189,11 @@ void CaptureProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
 
     pump(wantApp, wantChannel, static_cast<uint32_t>(numSamples));
 
-    const uint32_t tapRate = tapRing.sampleRate();
-    const bool tapRateOk = tapRate == 0
-                           || std::abs(static_cast<double>(tapRate) - hostRate_) <= 0.5;
-
-    if (wantApp && tapRing.isOpen() && tapRateOk)
+    // The bridge converts between the tap's rate and the host rate on its own
+    // (tapBridge.setInputRate above). Never blank this path just because the
+    // two rates differ: after a sample-rate switch that is exactly the state
+    // the app is in until the tap is rebuilt.
+    if (wantApp && tapRing.isOpen())
         tapBridge.pull(tapScratch.data(), static_cast<uint32_t>(numSamples));
     else
         std::fill(tapScratch.begin(), tapScratch.begin() + numSamples * 2, 0.0f);

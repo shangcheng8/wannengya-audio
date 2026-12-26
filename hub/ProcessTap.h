@@ -30,6 +30,11 @@ public:
     // compensation. Safe to call periodically from the agent's timer.
     void refreshGain();
 
+    // Re-reads the tap's audio format. If the source device changed sample
+    // rate while the tap was running, the ring's rate is updated so the
+    // plug-in's bridge starts converting from the new input rate.
+    void refreshFormat();
+
     float gain() const noexcept;
 
 private:

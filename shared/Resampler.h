@@ -49,7 +49,7 @@ public:
 
 private:
     std::vector<float> buffer_;
-    double   pos_   = 0.0;   // next output position, in frames from buffer start
+    double   pos_   = 1.0;   // next output position (in frames); >=1 so base-1 is in range
     double   step_  = 1.0;
     uint32_t count_ = 0;     // valid frames in buffer_
 };

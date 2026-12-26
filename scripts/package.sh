@@ -3,7 +3,7 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-1.0.7}"
+VERSION="${VERSION:-1.0.8}"
 BUILD_DIR="${BUILD_DIR:-build-release}"
 CMAKE="${CMAKE:-third_party/cmake-3.31.6-macos-universal/CMake.app/Contents/bin/cmake}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"

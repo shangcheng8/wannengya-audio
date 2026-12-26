@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <utility>
+#include <unistd.h>
 
 namespace {
 
@@ -192,7 +193,21 @@ bool setDeviceSampleRate(uint32_t deviceID, double rate)
     };
 
     Float64 value = rate;
-    return AudioObjectSetPropertyData(deviceID, &address, 0, nullptr, sizeof(value), &value) == noErr;
+    if (AudioObjectSetPropertyData(deviceID, &address, 0, nullptr, sizeof(value), &value) != noErr)
+        return false;
+
+    // The HAL applies a configuration change asynchronously (it stops and
+    // restarts IO around it). Waiting for the new nominal rate here means the
+    // caller can immediately read the stream format and get the new rate.
+    for (int i = 0; i < 100; ++i)
+    {
+        if (std::abs(deviceSampleRate(deviceID) - rate) < 0.5)
+            return true;
+
+        ::usleep(10000);
+    }
+
+    return false;
 }
 
 bool deviceHasStereoFloat(uint32_t deviceID, bool output)

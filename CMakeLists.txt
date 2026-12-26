@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(WannengyaAudio VERSION 1.0.7 LANGUAGES C CXX OBJC OBJCXX)
+project(WannengyaAudio VERSION 1.0.8 LANGUAGES C CXX OBJC OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -89,8 +89,8 @@ set_target_properties(WannengyaAgent PROPERTIES
     OUTPUT_NAME "wannengya Agent"
     MACOSX_BUNDLE_BUNDLE_NAME "万能鸭录音机架"
     MACOSX_BUNDLE_GUI_IDENTIFIER "com.wannengya.agent"
-    MACOSX_BUNDLE_BUNDLE_VERSION "1.0.7"
-    MACOSX_BUNDLE_SHORT_VERSION_STRING "1.0.7"
+    MACOSX_BUNDLE_BUNDLE_VERSION "1.0.8"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "1.0.8"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/agent"
 )
 
@@ -210,7 +210,7 @@ juce_add_gui_app(WannengyaPreview
     PRODUCT_NAME "wannengya Preview"
     COMPANY_NAME "wannengya"
     BUNDLE_ID "com.wannengya.preview"
-    VERSION "1.0.7"
+    VERSION "1.0.8"
 )
 
 juce_generate_juce_header(WannengyaPreview)

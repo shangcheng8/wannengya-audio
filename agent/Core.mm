@@ -121,6 +121,7 @@ struct Core::Impl
     int32_t appliedReturnPair = -1;
     uint32_t appliedCaptureRate = 0;
     uint32_t appliedReturnRate = 0;
+    uint32_t appliedCaptureHostRate = 0;
 
     uint64_t lastHeartbeat = 0;
     uint64_t lastTapAttempt = 0;
@@ -231,22 +232,17 @@ struct Core::Impl
             return;
         }
 
-        const bool rateMatches = hostRate == 0
-                                 || (tap != nullptr
-                                     && std::abs(tap->sampleRate() - static_cast<double>(hostRate)) <= 0.5);
+        // The tap runs on the source App's device clock, which need not equal
+        // the host's rate: the plug-in's DriftBridge converts between them.
+        // Keep the tap while the object/pid are unchanged, but rebuild it when
+        // the host rate changed so its format is read fresh.
+        const bool hostRateUnchanged = hostRate == 0 || hostRate == appliedCaptureHostRate
+                                       || appliedCaptureHostRate == 0;
 
-        if (tap && appliedObjectID == object && appliedPID == pid && rateMatches)
+        if (tap && appliedObjectID == object && appliedPID == pid && hostRateUnchanged)
         {
             publishSource(c->tapState, c->tapFault, wng::State::Running, wng::Fault::None);
             return;
-        }
-
-        if (tapRing.sampleRate() != 0
-            && hostRate != 0
-            && tapRing.sampleRate() != hostRate
-            && tap == nullptr)
-        {
-            tapRing.setSampleRate(hostRate);
         }
 
         tap.reset();
@@ -270,6 +266,7 @@ struct Core::Impl
         tap = std::move(candidate);
         appliedObjectID = object;
         appliedPID = pid;
+        appliedCaptureHostRate = hostRate;
         appliedCaptureRate = static_cast<uint32_t>(std::llround(tap->sampleRate()));
         publishSource(c->tapState, c->tapFault, wng::State::Running, wng::Fault::None);
         NSLog(@"wannengya: tapping %s (pid %d, %u ch @ %.0f Hz)", name.c_str(), (int) pid,
@@ -606,12 +603,23 @@ struct Core::Impl
         if (! returnPlayer && returnPluginLive && now - lastReturnAttempt > kRetryInterval)
             applyReturn();
 
-        // Process object IDs move between audio sessions; re-resolve so the tap
-        // does not end up attached to a dead object.
-        if (tap && now - lastRateCheck > 1'000'000'000ull)
+        // Every second, re-check the running sources against the host rate.
+        // The HAL applies sample-rate changes asynchronously, so a source that
+        // was started right after a switch may still carry the old rate; with
+        // no periodic pass it would stay stale until the next selection change.
+        if (now - lastRateCheck > 1'000'000'000ull)
         {
             lastRateCheck = now;
-            tap->refreshGain();
+
+            if (tap)
+            {
+                tap->refreshGain();
+                tap->refreshFormat();
+            }
+
+            applyTap();
+            applyChannel();
+            applyReturn();
         }
 
         updatePeaks();

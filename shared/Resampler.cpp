@@ -88,7 +88,9 @@ void SincResampler::reserve(uint32_t frames)
 void SincResampler::reset()
 {
     std::fill(buffer_.begin(), buffer_.end(), 0.0f);
-    pos_ = 0.0;
+    // Start one frame in: the first filter tap reads the frame before `base`,
+    // and with pos_ == 0 that is buffer_[-1] (a heap underflow).
+    pos_ = 1.0;
     count_ = 0;
 }
 

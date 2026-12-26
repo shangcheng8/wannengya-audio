@@ -32,5 +32,8 @@ int main(){
   run(44100,48000,128,0,30);
   run(48000,44100,256,0,30);
   run(96000,48000,64,0,30);
+  // Same-rate 44.1k: verifies the equal-rate path at 44100 as well.
+  run(44100,44100,128,0,10);
+  run(44100,44100,512,0,10);
   return 0;
 }

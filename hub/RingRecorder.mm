@@ -105,12 +105,17 @@ bool RingRecorder::start(const std::string& deviceUID, wng::RingBuffer& ring,
         desiredRate = host != 0 ? host : wng::kDefaultRate;
     }
 
-    const auto deviceRate = static_cast<uint32_t>(std::llround(deviceSampleRate(info.deviceID)));
+    auto deviceRate = static_cast<uint32_t>(std::llround(deviceSampleRate(info.deviceID)));
 
-    if (deviceRate != desiredRate && ! setDeviceSampleRate(info.deviceID, desiredRate))
+    if (deviceRate != desiredRate)
     {
-        error = "Could not set the virtual input to " + std::to_string(desiredRate) + " Hz";
-        return false;
+        if (! setDeviceSampleRate(info.deviceID, desiredRate))
+        {
+            error = "Could not set the virtual input to " + std::to_string(desiredRate) + " Hz";
+            return false;
+        }
+
+        deviceRate = static_cast<uint32_t>(std::llround(deviceSampleRate(info.deviceID)));
     }
 
     if (deviceRate != desiredRate)

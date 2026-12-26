@@ -33,4 +33,10 @@ echo "== drift bridge: block sizes and rate ratios"
     tests/drift_blocksize_test.cpp shared/DriftBridge.cpp shared/Resampler.cpp
 "$OUT/drift_blocksize"
 
+
+echo "== drift bridge: sample-rate change"
+"$CXX" -std=c++17 -O2 $INC -o "$OUT/drift_ratechange" \
+    tests/drift_ratechange_test.cpp shared/DriftBridge.cpp shared/Resampler.cpp
+"$OUT/drift_ratechange"
+
 echo "all tests passed"

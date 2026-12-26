@@ -163,6 +163,17 @@ bool RingPlayer::start(const std::string& deviceUID, wng::RingBuffer& ring, std:
     }
 
     const uint32_t deviceRate = static_cast<uint32_t>(std::llround(impl->format.mSampleRate));
+
+    if (desiredRate != 0 && deviceRate != desiredRate)
+    {
+        // Same rule as RingRecorder: the HAL may still report the old format
+        // right after the change. Do not start the bridge with a rate that is
+        // already out of date - the agent retries two seconds later.
+        error = "Waiting for the virtual output to switch to "
+                + std::to_string(desiredRate) + " Hz";
+        return false;
+    }
+
     impl->bridge.reset(deviceRate);
     impl->bridge.setInputRate(desiredRate != 0 ? desiredRate : deviceRate);
     impl->bridge.setTarget(wng::kTargetFrames);

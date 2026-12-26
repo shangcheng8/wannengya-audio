@@ -35,6 +35,7 @@ void DriftBridge::reset(uint32_t sampleRate, uint32_t bufferCapacity)
 
     resampler_.reset();
     resampler_.reserve(kScratchFrames * 4);
+    baseStep_ = 1.0;
     resampler_.setStep(baseStep_);
     lastStep_ = baseStep_;
     integral_ = 0.0;
@@ -47,10 +48,16 @@ void DriftBridge::reset(uint32_t sampleRate, uint32_t bufferCapacity)
 
 void DriftBridge::setInputRate(uint32_t inputRate)
 {
-    baseStep_ = inputRate > 0
-                    ? static_cast<double>(inputRate) / static_cast<double>(sampleRate_)
-                    : 1.0;
+    const double step = inputRate > 0
+                            ? static_cast<double>(inputRate) / static_cast<double>(sampleRate_)
+                            : 1.0;
 
+    // Called on every audio block: only touch the controller when the ratio
+    // really changes, otherwise the integrator is wiped out 100+ times a second.
+    if (std::abs(step - baseStep_) < 1e-12)
+        return;
+
+    baseStep_ = step;
     resampler_.setStep(baseStep_);
     lastStep_ = baseStep_;
     integral_ = 0.0;
