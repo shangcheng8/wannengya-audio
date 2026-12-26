@@ -4,7 +4,7 @@
 
 #include "Config.h"
 #include "Control.h"
-#include "DriftBridge.h"
+
 #include "RingBuffer.h"
 
 #include <atomic>
@@ -50,14 +50,14 @@ public:
     float outputPeak() const noexcept;
     uint32_t sampleRate() const noexcept;
 
-    uint32_t hostRate() const noexcept { return static_cast<uint32_t>(std::llround(hostRate_)); }
-    bool ringsOpen() const noexcept { return returnRing.isOpen(); }
-
-    void reconnect();
+    uint32_t hostRate() const noexcept { return hostRate_.load(std::memory_order_relaxed); }
+    bool ringsOpen() const noexcept { return ready.load(std::memory_order_acquire); }
+    bool occupied() const noexcept;
 
 private:
     void timerCallback() override;
     bool openRings();
+    void maintainEndpoint();
     void publish();
     wng::ControlBlock* control() const noexcept;
 
@@ -68,11 +68,13 @@ private:
     std::atomic<float> level { 0.0f };
     std::atomic<uint64_t> written { 0 };
 
-    double hostRate_ = 48000.0;
+    std::atomic<uint32_t> hostRate_ { wng::kDefaultRate };
+    std::atomic<bool> ready { false };
+    std::atomic<bool> prepared { false };
+    wng::Endpoint endpoint;
 
     juce::CriticalSection stateLock;
     int savedPair = wng::kDefaultReturnPair;
-    int reconnectTicks = 0;
     int launchTicks = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ReturnProcessor)

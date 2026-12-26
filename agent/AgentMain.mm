@@ -3,6 +3,9 @@
 #import <Foundation/Foundation.h>
 
 #include "Config.h"
+#include "Control.h"
+#include <cerrno>
+#include <cstdio>
 #include "Core.h"
 #include "PermissionGuide.h"
 #include "RingBuffer.h"
@@ -50,6 +53,40 @@ int acquireInstanceLock()
     }
 
     return fd;
+}
+
+// Run as the console user after the Agent has stopped. Never remove a
+// namespace in use by a live DAW, or unlink names belonging to other users.
+int cleanupSharedMemory()
+{
+    const int lock = acquireInstanceLock();
+    if (lock <= 0)
+    {
+        std::fprintf(stderr, "Agent still running. Close it before uninstalling.\n");
+        return 1;
+    }
+    wng::ControlMapping mapping;
+    if (mapping.open())
+    {
+        auto* c = mapping.block();
+        const auto now = wng::nowNs();
+        if (wng::liveBeat(c->captureHeartbeat.load(), now) || wng::liveBeat(c->returnHeartbeat.load(), now))
+        {
+            std::fprintf(stderr, "Close the DAW and wait five seconds before uninstalling.\n");
+            return 1;
+        }
+        mapping.close();
+    }
+    for (const auto& name : { wng::tapRingName(), wng::channelRingName(),
+                              wng::returnRingName(), wng::controlName() })
+    {
+        if (::shm_unlink(name.c_str()) != 0 && errno != ENOENT)
+        {
+            std::perror("wannengya shm_unlink");
+            return 1;
+        }
+    }
+    return 0;
 }
 
 } // namespace
@@ -154,6 +191,9 @@ int main(int argc, const char* argv[])
 
     @autoreleasepool
     {
+        if (argc == 2 && std::strcmp(argv[1], "--cleanup-shm") == 0)
+            return cleanupSharedMemory();
+
         NSApplication* application = [NSApplication sharedApplication];
         [application setActivationPolicy:NSApplicationActivationPolicyAccessory];
 

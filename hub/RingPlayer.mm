@@ -2,7 +2,7 @@
 
 #include "AudioDevices.h"
 #include "Config.h"
-#include "DriftBridge.h"
+#include "RingStream.h"
 
 #import <CoreAudio/CoreAudio.h>
 #import <Foundation/Foundation.h>
@@ -16,11 +16,12 @@
 struct RingPlayer::Impl
 {
     wng::RingBuffer* ring = nullptr;
-    wng::DriftBridge bridge;
+    wng::RingStream stream;
     AudioDeviceID device = kAudioObjectUnknown;
     AudioDeviceIOProcID ioProc = nullptr;
     AudioStreamBasicDescription format {};
     std::string uid;
+    std::atomic<uint64_t> lastCallback { 0 };
     std::atomic<bool> running { false };
     std::atomic<uint64_t> framesPlayed { 0 };
     std::vector<float> scratch;
@@ -54,22 +55,10 @@ struct RingPlayer::Impl
         if (static_cast<size_t>(frames) * 2 > scratch.size())
             return;
 
-        // Pull from the ring into the bridge first so the standing buffer is
-        // maintained independently of the IO block size.
-        const uint32_t available = ring->available();
-        const uint32_t needed = frames + 32;
-
-        if (available > 0)
-        {
-            const uint32_t take = std::min(available, needed);
-            ring->read(scratch.data(), take);
-            bridge.push(scratch.data(), take);
-        }
-
-        if (static_cast<size_t>(frames) * 2 > scratch.size())
-            return;
-
-        bridge.pull(scratch.data(), frames);
+        if (output->mBuffers[0].mData == nullptr) return;
+        if (nonInterleaved && output->mNumberBuffers > 1
+            && output->mBuffers[1].mDataByteSize < frames * sizeof(float)) return;
+        stream.render(*ring, scratch.data(), frames);
 
         if (nonInterleaved)
         {
@@ -104,6 +93,7 @@ struct RingPlayer::Impl
             }
         }
 
+        lastCallback.store(wng::nowNs(), std::memory_order_relaxed);
         framesPlayed.fetch_add(frames, std::memory_order_relaxed);
     }
 };
@@ -132,16 +122,8 @@ bool RingPlayer::start(const std::string& deviceUID, wng::RingBuffer& ring, std:
 
     const uint32_t desiredRate = ring.sampleRate();
 
-    if (desiredRate != 0)
-    {
-        const auto current = static_cast<uint32_t>(std::llround(deviceSampleRate(info.deviceID)));
-
-        if (current != desiredRate && ! setDeviceSampleRate(info.deviceID, desiredRate))
-        {
-            error = "Could not set the virtual output to " + std::to_string(desiredRate) + " Hz";
-            return false;
-        }
-    }
+    if (wng::supportedRate(desiredRate))
+        setDeviceSampleRate(info.deviceID, desiredRate);
 
     impl->ring = &ring;
     impl->uid = deviceUID;
@@ -164,21 +146,18 @@ bool RingPlayer::start(const std::string& deviceUID, wng::RingBuffer& ring, std:
 
     const uint32_t deviceRate = static_cast<uint32_t>(std::llround(impl->format.mSampleRate));
 
-    if (desiredRate != 0 && deviceRate != desiredRate)
+    // A device locked to the other supported rate is still usable.
+    // The stream resamples from the DAW's ring to the actual output clock.
+    if (! wng::supportedRate(deviceRate) || impl->format.mChannelsPerFrame < 2)
     {
-        // Same rule as RingRecorder: the HAL may still report the old format
-        // right after the change. Do not start the bridge with a rate that is
-        // already out of date - the agent retries two seconds later.
-        error = "Waiting for the virtual output to switch to "
-                + std::to_string(desiredRate) + " Hz";
+        error = "Virtual output must be stereo at 44100 or 48000 Hz";
         return false;
     }
 
-    impl->bridge.reset(deviceRate);
-    impl->bridge.setInputRate(desiredRate != 0 ? desiredRate : deviceRate);
-    impl->bridge.setTarget(wng::kTargetFrames);
+    impl->stream.prepare(deviceRate);
 
     impl->scratch.assign(16384 * 2, 0.0f);
+    ring.discardPending();
     ring.setActive(true);
 
     Impl* pointer = impl.get();
@@ -197,6 +176,7 @@ bool RingPlayer::start(const std::string& deviceUID, wng::RingBuffer& ring, std:
         return false;
     }
 
+    impl->lastCallback.store(wng::nowNs());
     impl->running.store(true, std::memory_order_release);
     status = AudioDeviceStart(impl->device, impl->ioProc);
 
@@ -224,6 +204,7 @@ void RingPlayer::stop()
 
     impl->device = kAudioObjectUnknown;
     impl->uid.clear();
+    if (impl->ring) impl->ring->setActive(false);
     impl->ring = nullptr;
 }
 
@@ -244,5 +225,13 @@ std::string RingPlayer::deviceUID() const noexcept
 
 void RingPlayer::setTarget(uint32_t frames)
 {
-    impl->bridge.setTarget(frames);
+    impl->stream.bridge.setTarget(frames);
+}
+
+
+bool RingPlayer::healthy() const noexcept
+{
+    const auto last = impl->lastCallback.load(std::memory_order_relaxed);
+    return isRunning() && wng::nowNs() - last < 3'000'000'000ull
+           && std::abs(deviceSampleRate(impl->device) - sampleRate()) < 0.5;
 }

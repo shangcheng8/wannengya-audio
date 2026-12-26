@@ -23,6 +23,8 @@ public:
     // When they differ the bridge also acts as a sample-rate converter.
     void reset(uint32_t outputRate, uint32_t bufferCapacity = 16384);
     void setInputRate(uint32_t inputRate);
+    // Audio-thread discontinuity. Retain all storage and diagnostic counters.
+    void flush() noexcept;
 
     // Tune the standing buffer. Cheap; safe to call at any time.
     void setTarget(uint32_t frames, uint32_t toleranceFrames = 32);
@@ -41,6 +43,7 @@ public:
 
     // Current standing buffer, in frames.
     uint32_t buffered() const noexcept;
+    bool primed() const noexcept { return primed_; }
 
     uint32_t targetFrames() const noexcept { return target_; }
     uint32_t underruns() const noexcept { return underruns_.load(std::memory_order_relaxed); }
@@ -73,11 +76,10 @@ private:
     SincResampler resampler_;
     double lastStep_ = 1.0;
     double integral_ = 0.0;
-    int    integralSamples_ = 0;
     uint64_t processedFrames_ = 0;
     uint64_t lastControllerFrames_ = 0;
+    uint32_t lowWater_ = UINT32_MAX;
     bool primed_ = false;
-    uint32_t starveBlocks_ = 0;
 };
 
 } // namespace wng

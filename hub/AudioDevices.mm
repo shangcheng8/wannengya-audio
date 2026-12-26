@@ -199,7 +199,8 @@ bool setDeviceSampleRate(uint32_t deviceID, double rate)
     // The HAL applies a configuration change asynchronously (it stops and
     // restarts IO around it). Waiting for the new nominal rate here means the
     // caller can immediately read the stream format and get the new rate.
-    for (int i = 0; i < 100; ++i)
+    // Bound main-loop work. Both supported rates can stream while the HAL settles.
+    for (int i = 0; i < 10; ++i)
     {
         if (std::abs(deviceSampleRate(deviceID) - rate) < 0.5)
             return true;

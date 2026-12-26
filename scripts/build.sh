@@ -30,7 +30,7 @@ CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-MacLoopback Dev}" \
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-MacLoopback Dev}" \
 sh cmake/postprocess_agent.sh "$BUILD/agent/wannengya Agent.app"
 
-CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-MacLoopback Dev}" sh scripts/build_driver.sh
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-MacLoopback Dev}" BUILD="$BUILD" sh scripts/build_driver.sh
 
 echo
 echo "built:"

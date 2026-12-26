@@ -86,7 +86,7 @@ void summary()
 
     std::printf("agent    %s  (heartbeat %.1f s ago)\n", age >= 0.0 && age < 2.0 ? "online" : "offline", age);
     std::printf("mode     %u   app pid %d \"%.*s\"   capture pair %d   return pair %d\n",
-                c->mode.load(), c->appPID.load(), static_cast<int>(sizeof(c->appName)), c->appName,
+                c->mode.load(), c->appPID.load(), static_cast<int>(wng::kRingNameSize), c->appName.get().c_str(),
                 c->capturePair.load(), c->returnPair.load());
     std::printf("tap      %-9s  channel %-9s  return %-9s\n",
                 stateText(static_cast<wng::State>(c->tapState.load())),

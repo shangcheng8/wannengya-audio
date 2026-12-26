@@ -23,6 +23,7 @@ public:
     void stop();
 
     bool isRunning() const noexcept;
+    bool healthy() const noexcept;
     double sampleRate() const noexcept;
     std::string deviceUID() const noexcept;
 

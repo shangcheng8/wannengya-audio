@@ -9,7 +9,7 @@
 namespace wng {
 
 inline constexpr uint32_t kRingMagic   = 0x574E4752; // 'WNGR'
-inline constexpr uint32_t kRingVersion = 3;
+inline constexpr uint32_t kRingVersion = 4;
 
 inline constexpr uint32_t kChannels       = 2;
 inline constexpr size_t   kDataOffset     = 4096;
@@ -42,6 +42,8 @@ struct alignas(64) RingHeader
 
     std::atomic<uint64_t> writeFrames { 0 };
     std::atomic<uint64_t> readFrames { 0 };
+    std::atomic<uint64_t> sessionStart { 0 };
+    std::atomic<uint64_t> generation { 0 };
     std::atomic<uint64_t> producerHeartbeat { 0 };
     std::atomic<uint64_t> overruns { 0 };
     std::atomic<uint64_t> underruns { 0 };
@@ -83,6 +85,9 @@ public:
     uint32_t sampleRate() const noexcept;
 
     void setActive(bool active);
+    bool active() const noexcept { return header_ && header_->active.load(std::memory_order_acquire); }
+    void discardPending() noexcept;
+    void beginSession() noexcept;
     void setSampleRate(uint32_t rate);
     void setHostSampleRate(uint32_t rate);
     void setSourceName(const std::string& name);

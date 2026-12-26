@@ -1,7 +1,7 @@
 #include "ProcessTap.h"
 
 #include "ProcessList.h"
-#include "Resampler.h"
+#include "Config.h"
 
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreAudio/AudioHardwareTapping.h>
@@ -60,7 +60,6 @@ struct ProcessTap::Impl
     std::atomic<float> gain { 1.0f };
     std::atomic<uint64_t> framesCaptured { 0 };
     std::vector<float> scratch;
-    std::vector<float> pulled;
 
     void updateGain(uint32_t pairs)
     {
@@ -139,7 +138,7 @@ struct ProcessTap::Impl
 
         const size_t needed = static_cast<size_t>(frames) * 2;
 
-        if (needed > scratch.size() || needed > pulled.size())
+        if (needed > scratch.size())
             return;
 
         const auto* samples = static_cast<const float*>(buffer->mData);
@@ -161,7 +160,8 @@ struct ProcessTap::Impl
             for (UInt32 i = 0; i < input->mNumberBuffers; ++i)
             {
                 const AudioBuffer& candidate = input->mBuffers[i];
-                if (&candidate != buffer && candidate.mNumberChannels == 1 && candidate.mData != nullptr)
+                if (&candidate != buffer && candidate.mNumberChannels == 1 && candidate.mData != nullptr
+                    && candidate.mDataByteSize >= frames * sizeof(float))
                 {
                     partner = &candidate;
                     break;
@@ -209,14 +209,6 @@ bool ProcessTap::start(uint32_t processObjectID, wng::RingBuffer& ring,
     // this branch - not the build - is what keeps one binary usable on macOS 12
     // and 13, where only 虚拟通道 capture works.
     if (@available(macOS 14.2, *))
-    {
-    }
-    else
-    {
-        error = "process taps need macOS 14.2 or newer";
-        return false;
-    }
-
     @autoreleasepool
     {
         CATapDescription* description =
@@ -299,10 +291,15 @@ bool ProcessTap::start(uint32_t processObjectID, wng::RingBuffer& ring,
         }
 
         impl->scratch.assign(16384 * 2, 0.0f);
-        impl->pulled.assign(16384 * 2, 0.0f);
         impl->framesCaptured.store(0, std::memory_order_relaxed);
 
         const uint32_t tapRate = static_cast<uint32_t>(std::llround(impl->format.mSampleRate));
+        if (! wng::supportedRate(tapRate))
+        {
+            error = "unsupported sample rate";
+            stop();
+            return false;
+        }
         ring.resetForProducer(tapRate, sourceName);
 
         Impl* pointer = impl.get();
@@ -334,9 +331,10 @@ bool ProcessTap::start(uint32_t processObjectID, wng::RingBuffer& ring,
         }
 
         ring.setActive(true);
+        return true;
     }
-
-    return true;
+    error = "process taps need macOS 14.2 or newer";
+    return false;
 }
 
 void ProcessTap::stop()
@@ -427,8 +425,9 @@ void ProcessTap::refreshFormat()
 
     impl->format = format;
 
-    if (impl->ring != nullptr)
-        impl->ring->setSampleRate(static_cast<uint32_t>(std::llround(format.mSampleRate)));
+    // A running aggregate may retain the old format. Recreate it on the
+    // main thread and start a fresh ring session instead of relabelling old PCM.
+    stop();
 
     NSLog(@"wannengya: tap rate changed to %.0f Hz", format.mSampleRate);
 }

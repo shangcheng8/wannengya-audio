@@ -15,14 +15,6 @@ using namespace wng::theme;
 
 namespace {
 
-juce::Image toImage(const std::vector<uint8_t>& bytes)
-{
-    if (bytes.empty())
-        return {};
-
-    return juce::ImageFileFormat::loadFrom(bytes.data(), bytes.size());
-}
-
 // One column grid, no nested boxes: every control starts at kFieldX and ends at
 // kWidth - kMargin, and the meters use the same two edges, so nothing can drift
 // out of line when a row is added.
@@ -126,7 +118,6 @@ CaptureEditor::CaptureEditor(CaptureProcessor& p)
     refreshButton.onClick = [this]
     {
         refreshApps();
-        processor.reconnect();
         updateStatus();
     };
     addAndMakeVisible(refreshButton);
@@ -266,10 +257,18 @@ void CaptureEditor::resized()
 
 void CaptureEditor::refreshApps()
 {
-    processes = listAudioProcesses(true);
+    if (appBox.isPopupActive()) return;
+    auto updated = systemSupportsAppCapture() ? listAudioProcesses() : std::vector<AudioProcessInfo>{};
+    if (appBox.getNumItems() && updated == processes
+        && shownPID == processor.appPID() && shownName == processor.appName())
+    {
+        pairBox.setSelectedId(processor.pairSelected() ? processor.selectedPair() + 2 : 1,
+                              juce::dontSendNotification);
+        return;
+    }
+    processes = std::move(updated);
 
     appBox.clear(juce::dontSendNotification);
-    images.clear();
 
     // Item 1 is "none"; the rest map 1:1 onto `processes` starting at id 2.
     appBox.addItem(zh("不使用"), 1);
@@ -277,7 +276,6 @@ void CaptureEditor::refreshApps()
     for (size_t i = 0; i < processes.size(); ++i)
     {
         const auto& info = processes[i];
-        images.push_back(toImage(info.iconPNG));
 
         auto name = juce::String::fromUTF8(info.name.c_str());
 
@@ -299,11 +297,14 @@ void CaptureEditor::syncFromProcessor()
 
     int id = 1;
 
-    if (pid > 0)
+    shownPID = pid;
+    shownName = name;
+    if (processor.appSelected())
     {
+        const auto bundle = processor.appBundleID();
         for (size_t i = 0; i < processes.size(); ++i)
         {
-            if (processes[i].pid == pid)
+            if (processes[i].pid == pid && juce::String::fromUTF8(processes[i].bundleID.c_str()) == bundle)
             {
                 id = static_cast<int>(i) + 2;
                 break;
@@ -328,6 +329,14 @@ void CaptureEditor::syncFromProcessor()
 
 void CaptureEditor::updateStatus()
 {
+    if (processor.occupied() || ! supportedRate(processor.hostRate()))
+    {
+        agentDot.setState(true, warning);
+        agentLabel.setText(zh("待命"), juce::dontSendNotification);
+        footer.setText(processor.occupied() ? zh("另一条轨道正在采集，释放后自动接管")
+                                            : zh("请将工程设为 44.1 或 48 kHz"), juce::dontSendNotification);
+        return;
+    }
     const bool alive = processor.agentAlive();
     const auto state = processor.agentState();
 
@@ -401,13 +410,15 @@ void CaptureEditor::updateStatus()
                      ? zh("系统设置 → 隐私与安全性 → 麦克风 → 万能鸭录音机架")
                      : zh("系统设置 → 隐私与安全性 → 录屏与系统录音 → 万能鸭录音机架");
     }
-    else if (processor.appSelected()
-             && processor.tapState() == State::Waiting
-             && processor.tapFault() == Fault::ProcessGone)
+    else if (processor.appSelected() && processor.tapFault() == Fault::Unsupported)
+    {
+        detail = zh("请将应用的输出设备设为 44.1 或 48 kHz");
+    }
+    else if (processor.appSelected() && (processor.appPID() <= 0 || processor.tapFault() == Fault::ProcessGone))
     {
         detail = zh("应用未在播放，重新打开后会自动连接");
     }
-    else if (processor.appSelected()
+    else if (processor.pairSelected()
              && processor.channelRate() > 0
              && processor.hostRate() > 0
              && processor.channelRate() != processor.hostRate())
@@ -438,8 +449,8 @@ void CaptureEditor::timerCallback()
         refreshApps();
     }
 
-    appMeter.setLevel(processor.appSelected() ? processor.tapPeak() : 0.0f);
-    pairMeter.setLevel(processor.pairSelected() ? processor.channelPeak() : 0.0f);
+    appMeter.setLevel(! processor.occupied() && processor.appSelected() ? processor.tapPeak() : 0.0f);
+    pairMeter.setLevel(! processor.occupied() && processor.pairSelected() ? processor.channelPeak() : 0.0f);
     outMeter.setLevel(processor.outputPeak());
 
     updateStatus();

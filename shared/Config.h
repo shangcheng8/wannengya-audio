@@ -41,6 +41,10 @@ inline constexpr int kDefaultCapturePair = 1;
 inline constexpr uint32_t kRingChannels   = 2;
 inline constexpr uint32_t kRingCapacity   = 192000; // 4 s at 48 kHz
 inline constexpr uint32_t kDefaultRate    = 48000;
+inline constexpr bool supportedRate(uint32_t rate) noexcept
+{
+    return rate == 44100 || rate == 48000;
+}
 
 // Target standing buffer inside every cross-process/cross-device ring. The
 // resampler holds this constant, so this is the only latency the bridge adds.

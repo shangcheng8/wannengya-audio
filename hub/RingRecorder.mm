@@ -18,6 +18,7 @@ struct RingRecorder::Impl
     AudioDeviceID device = kAudioObjectUnknown;
     AudioDeviceIOProcID ioProc = nullptr;
     AudioStreamBasicDescription format {};
+    std::atomic<uint64_t> lastCallback { 0 };
     std::atomic<bool> running { false };
     std::atomic<uint64_t> framesCaptured { 0 };
     std::vector<float> scratch;
@@ -45,6 +46,7 @@ struct RingRecorder::Impl
 
         if (input->mNumberBuffers >= 2 && input->mBuffers[1].mData != nullptr)
         {
+            if (input->mBuffers[1].mDataByteSize < frames * sizeof(float)) return;
             const auto* right = static_cast<const float*>(input->mBuffers[1].mData);
 
             for (uint32_t i = 0; i < frames; ++i)
@@ -71,6 +73,7 @@ struct RingRecorder::Impl
         }
 
         ring->write(scratch.data(), frames);
+        lastCallback.store(wng::nowNs(), std::memory_order_relaxed);
         framesCaptured.fetch_add(frames, std::memory_order_relaxed);
     }
 };
@@ -98,31 +101,15 @@ bool RingRecorder::start(const std::string& deviceUID, wng::RingBuffer& ring,
         return false;
     }
 
-    uint32_t desiredRate = ring.sampleRate();
-    if (desiredRate == 0)
+    // Prefer the DAW clock. If another client holds the other supported
+    // rate, publish the actual input rate for the Capture resampler.
+    const auto desiredRate = ring.sampleRate();
+    if (wng::supportedRate(desiredRate))
+        setDeviceSampleRate(info.deviceID, desiredRate);
+    const auto deviceRate = static_cast<uint32_t>(std::llround(deviceSampleRate(info.deviceID)));
+    if (! wng::supportedRate(deviceRate))
     {
-        const uint32_t host = ring.header()->hostSampleRate.load(std::memory_order_relaxed);
-        desiredRate = host != 0 ? host : wng::kDefaultRate;
-    }
-
-    auto deviceRate = static_cast<uint32_t>(std::llround(deviceSampleRate(info.deviceID)));
-
-    if (deviceRate != desiredRate)
-    {
-        if (! setDeviceSampleRate(info.deviceID, desiredRate))
-        {
-            error = "Could not set the virtual input to " + std::to_string(desiredRate) + " Hz";
-            return false;
-        }
-
-        deviceRate = static_cast<uint32_t>(std::llround(deviceSampleRate(info.deviceID)));
-    }
-
-    if (deviceRate != desiredRate)
-    {
-        // The HAL applies rate changes asynchronously; the agent retries.
-        error = "Waiting for the virtual input to switch to "
-                + std::to_string(desiredRate) + " Hz";
+        error = "Virtual input rate must be 44100 or 48000 Hz";
         return false;
     }
 
@@ -150,6 +137,7 @@ bool RingRecorder::start(const std::string& deviceUID, wng::RingBuffer& ring,
         return false;
     }
 
+    impl->lastCallback.store(wng::nowNs());
     impl->running.store(true, std::memory_order_release);
     status = AudioDeviceStart(impl->device, impl->ioProc);
 
@@ -177,6 +165,7 @@ void RingRecorder::stop()
     }
 
     impl->device = kAudioObjectUnknown;
+    if (impl->ring) impl->ring->setActive(false);
     impl->ring = nullptr;
 }
 
@@ -188,4 +177,12 @@ bool RingRecorder::isRunning() const noexcept
 double RingRecorder::sampleRate() const noexcept
 {
     return impl->format.mSampleRate;
+}
+
+
+bool RingRecorder::healthy() const noexcept
+{
+    const auto last = impl->lastCallback.load(std::memory_order_relaxed);
+    return isRunning() && wng::nowNs() - last < 3'000'000'000ull
+           && std::abs(deviceSampleRate(impl->device) - sampleRate()) < 0.5;
 }

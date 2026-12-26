@@ -94,7 +94,38 @@ int main()
     wng_GetPropertyData(gDriverRef, dev, 0, &addr, 0, nullptr, size, &size, &period);
     printf("latency=%u safety=%u zeroPeriod=%u\n", latency, safety, period);
 
+    // A discontinuity after one lap must not expose the previous lap.
+    auto& ring = gDevices[1].ring;
+    ring.clear();
+    for (uint32_t t = 0; t < kRingFrames; t += frames) ring.write(a.data(), frames, t);
+    ring.write(c2.data(), frames, kRingFrames + frames);
+    ring.read(b.data(), frames, kRingFrames);
+    for (float v : b) if (v != 0) ++mismatches;
+    ring.write(c2.data(), frames, 32);
+    ring.read(b.data(), frames, 32);
+    for (float v : b) if (v != 0.25f) ++mismatches;
+    ring.clear();
+    ring.write(a.data(), frames, -64);
+    ring.read(b.data(), frames, 0);
+    for (uint32_t i = 0; i < frames * 2; ++i)
+        if (b[i] != (i < 128 ? 0.5f : 0.0f)) ++mismatches;
+    std::printf("timeline mismatches: %u\n", mismatches);
+    AudioValueRange rates[2] {};
+    addr.mSelector = kAudioDevicePropertyAvailableNominalSampleRates;
+    addr.mScope = kAudioObjectPropertyScopeGlobal;
+    size = sizeof(rates);
+    if (kSampleRateCount != 2 || wng_GetPropertyData(gDriverRef, dev, 0, &addr, 0, nullptr,
+        size, &size, rates) != noErr || size != sizeof(rates)
+        || rates[0].mMinimum != 44100.0 || rates[1].mMinimum != 48000.0) ++mismatches;
+    for (double rate : {44100.0, 48000.0, 44100.0})
+    {
+        auto* format = static_cast<AudioStreamBasicDescription*>(malloc(sizeof(AudioStreamBasicDescription)));
+        describeFormat(*format, rate);
+        if (wng_PerformDeviceConfigurationChange(gDriverRef, dev, kChangeRequest_SampleRate, format) != noErr
+            || gDevices[1].format.mSampleRate != rate || ring.writtenHead.load() != 0) ++mismatches;
+    }
     wng_StopIO(gDriverRef, fresh, 0);
     wng_StopIO(gDriverRef, dev, 0);
-    return 0;
+    return firstHeard == 8 && mismatches == 0 && maxCold == 0.0f
+           && latency == 0 && safety == 64 && period == 1024 ? 0 : 1;
 }

@@ -13,7 +13,7 @@ constexpr int kCent = SincResampler::kTaps / 2 - 1;
 struct TableHolder
 {
     std::once_flag once;
-    float coeff[SincResampler::kPhases][SincResampler::kTaps] {};
+    float coeff[2][SincResampler::kPhases][SincResampler::kTaps] {};
 };
 
 TableHolder& table()
@@ -39,6 +39,7 @@ double sinc(double x)
 
 SincResampler::SincResampler()
 {
+    prepareTable();
     buffer_.assign(static_cast<size_t>(kTaps) * kChannels, 0.0f);
     count_ = 0;
 }
@@ -48,30 +49,34 @@ void SincResampler::prepareTable()
     auto& t = table();
     std::call_once(t.once, [&t]
     {
-        // Output n interpolates the input at position kCent + n*step, so the
-        // window spans taps centred there.
-        for (int p = 0; p < kPhases; ++p)
+        // The second bank leaves a transition band below the 44.1 kHz
+        // Nyquist frequency. Clock corrections never switch filter banks.
+        for (int bank = 0; bank < 2; ++bank)
         {
-            const double frac = static_cast<double>(p) / kPhases;
-            double sum = 0.0;
-
-            for (int tap = 0; tap < kTaps; ++tap)
+            const double cutoff = bank == 0 ? 1.0 : 0.87;
+            for (int p = 0; p < kPhases; ++p)
             {
-                const double x = static_cast<double>(tap - kCent) - frac;
-                const double u = (x + kTaps / 2.0) / kTaps;
-                const double v = sinc(x) * blackmanWindow(u);
+                const double frac = static_cast<double>(p) / kPhases;
+                double sum = 0.0;
 
-                t.coeff[p][tap] = static_cast<float>(v);
-                sum += v;
-            }
-
-            // Unity DC gain per phase: keeps the interpolator transparent in
-            // the passband instead of showing a phase-dependent ripple.
-            if (std::abs(sum) > 1e-9)
-            {
-                const float scale = static_cast<float>(1.0 / sum);
                 for (int tap = 0; tap < kTaps; ++tap)
-                    t.coeff[p][tap] *= scale;
+                {
+                    const double x = static_cast<double>(tap - kCent) - frac;
+                    const double u = (x + kTaps / 2.0) / kTaps;
+                    const double v = cutoff * sinc(cutoff * x) * blackmanWindow(u);
+
+                    t.coeff[bank][p][tap] = static_cast<float>(v);
+                    sum += v;
+                }
+
+                // Unity DC gain per phase: keeps the interpolator transparent in
+                // the passband instead of showing a phase-dependent ripple.
+                if (std::abs(sum) > 1e-9)
+                {
+                    const float scale = static_cast<float>(1.0 / sum);
+                    for (int tap = 0; tap < kTaps; ++tap)
+                        t.coeff[bank][p][tap] *= scale;
+                }
             }
         }
     });
@@ -87,7 +92,7 @@ void SincResampler::reserve(uint32_t frames)
 
 void SincResampler::reset()
 {
-    std::fill(buffer_.begin(), buffer_.end(), 0.0f);
+    // count_ makes old samples inaccessible. No bulk clear on the IO thread.
     // Start one frame in: the first filter tap reads the frame before `base`,
     // and with pos_ == 0 that is buffer_[-1] (a heap underflow).
     pos_ = 1.0;
@@ -121,8 +126,15 @@ uint32_t SincResampler::process(float* out, uint32_t maxFrames)
     if (out == nullptr || maxFrames == 0 || count_ < static_cast<uint32_t>(kTaps))
         return 0;
 
-    prepareTable();
-    const float (*coeff)[kTaps] = table().coeff;
+    if (step_ == 1.0 && pos_ == 1.0)
+    {
+        const uint32_t n = std::min(maxFrames, count_ - kTaps + 1);
+        std::memcpy(out, buffer_.data() + kCent * kChannels, n * kChannels * sizeof(float));
+        count_ -= n;
+        std::memmove(buffer_.data(), buffer_.data() + n * kChannels, count_ * kChannels * sizeof(float));
+        return n;
+    }
+    const float (*coeff)[kTaps] = table().coeff[step_ > 1.01 ? 1 : 0];
 
     uint32_t produced = 0;
 

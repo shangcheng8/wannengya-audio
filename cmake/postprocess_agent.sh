@@ -21,6 +21,7 @@ set_key() {
 
 # No Dock icon, no window: the agent is a background service.
 set_key LSUIElement bool true
+set_key WNGCleanupSupported bool true
 set_key NSPrincipalClass string NSApplication
 # The binary itself is built for 12.0; say so, or LaunchServices has no way
 # to tell the user why it will not start on 11.

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
+#include <new>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -16,9 +18,65 @@
 
 namespace wng {
 
-// One control block shared by the Agent, the Capture plug-in and the Return
-// plug-in. Every field is a lock-free atomic; strings are written then published
-// with a sequence counter so a reader never sees a half-written name.
+inline constexpr uint64_t kPluginTimeout = 5'000'000'000ull;
+inline bool liveBeat(uint64_t beat, uint64_t now) noexcept
+{
+    return beat != 0 && (beat >= now || now - beat <= kPluginTimeout);
+}
+
+// One SPSC endpoint per role. A standby instance never touches another
+// instance's selections or cursors. The timestamp and owner change together.
+class Endpoint
+{
+public:
+    bool claim(std::atomic<uint64_t>& slot, uint64_t now) const noexcept
+    {
+        auto current = slot.load(std::memory_order_acquire);
+        const uint32_t tick = static_cast<uint32_t>(now / 1'000'000);
+        const int32_t age = static_cast<int32_t>(tick - static_cast<uint32_t>(current));
+        if (current && (current >> 32) != id && age <= 5000)
+            return false;
+        return slot.compare_exchange_strong(current, (id << 32) | tick, std::memory_order_acq_rel);
+    }
+
+    bool owns(const std::atomic<uint64_t>& slot) const noexcept
+    {
+        return (slot.load(std::memory_order_acquire) >> 32) == id;
+    }
+
+    void release(std::atomic<uint64_t>& slot) const noexcept
+    {
+        auto current = slot.load(std::memory_order_acquire);
+        if ((current >> 32) == id)
+            slot.compare_exchange_strong(current, 0, std::memory_order_acq_rel);
+    }
+
+private:
+    const uint64_t id = arc4random() | 1u;
+};
+
+struct SharedText
+{
+    std::atomic<char> bytes[kRingNameSize] {};
+    void set(const std::string& text)
+    {
+        const auto count = std::min(text.size(), kRingNameSize - 1);
+        for (size_t i = 0; i < count; ++i) bytes[i].store(text[i], std::memory_order_relaxed);
+        bytes[count].store(0, std::memory_order_relaxed);
+    }
+    std::string get() const
+    {
+        std::string result;
+        for (const auto& byte : bytes)
+        {
+            const auto ch = byte.load(std::memory_order_relaxed);
+            if (! ch) break;
+            result += ch;
+        }
+        return result;
+    }
+};
+
 struct alignas(64) ControlBlock
 {
     std::atomic<uint32_t> magic { 0 };
@@ -31,8 +89,12 @@ struct alignas(64) ControlBlock
     std::atomic<uint32_t> appObjectID { 0 };
     std::atomic<int32_t>  capturePair { kDefaultCapturePair };
     std::atomic<uint32_t> hostRate { 0 };
-    char appBundleID[kRingNameSize] = {};
-    char appName[kRingNameSize] = {};
+    SharedText appBundleID;
+    SharedText appName;
+    std::atomic<uint64_t> captureOwner { 0 };
+    std::atomic<uint64_t> returnOwner { 0 };
+    std::atomic<uint32_t> captureApplied { 0 };
+    std::atomic<uint32_t> returnApplied { 0 };
 
     // Plug-ins bump these from their UI timer. When a heartbeat goes stale the
     // Agent releases the tap, so a crashed DAW cannot leave an App muted.
@@ -93,31 +155,22 @@ private:
 // object is created mode 0600: no other local account can read or inject audio.
 inline std::string controlName()
 {
-    return "/wannengya." + std::to_string(static_cast<unsigned>(getuid())) + ".ctl";
+    return "/wng4." + std::to_string(static_cast<unsigned>(getuid())) + ".ctl";
 }
 
 inline std::string tapRingName()
 {
-    return "/wannengya." + std::to_string(static_cast<unsigned>(getuid())) + ".tap";
+    return "/wng4." + std::to_string(static_cast<unsigned>(getuid())) + ".tap";
 }
 
 inline std::string channelRingName()
 {
-    return "/wannengya." + std::to_string(static_cast<unsigned>(getuid())) + ".ch";
+    return "/wng4." + std::to_string(static_cast<unsigned>(getuid())) + ".ch";
 }
 
 inline std::string returnRingName()
 {
-    return "/wannengya." + std::to_string(static_cast<unsigned>(getuid())) + ".ret";
-}
-
-inline void copyText(char* destination, size_t size, const std::string& text)
-{
-    if (destination == nullptr || size == 0)
-        return;
-
-    std::memset(destination, 0, size);
-    std::memcpy(destination, text.data(), std::min(text.size(), size - 1));
+    return "/wng4." + std::to_string(static_cast<unsigned>(getuid())) + ".ret";
 }
 
 inline ControlMapping::~ControlMapping()
@@ -138,8 +191,12 @@ inline bool ControlMapping::open()
 
     if (fresh)
     {
-        ::fchmod(fd_, 0600);
-        ::ftruncate(fd_, static_cast<off_t>(size_));
+        if (::ftruncate(fd_, static_cast<off_t>(size_)) != 0)
+        {
+            close();
+            ::shm_unlink(name.c_str());
+            return false;
+        }
     }
     else
     {
@@ -149,6 +206,12 @@ inline bool ControlMapping::open()
     if (fd_ < 0)
         return false;
 
+    struct stat st {};
+    if (::fstat(fd_, &st) != 0 || st.st_size < static_cast<off_t>(size_))
+    {
+        close();
+        return false;
+    }
     base_ = ::mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
 
     if (base_ == MAP_FAILED)
@@ -161,12 +224,13 @@ inline bool ControlMapping::open()
 
     block_ = static_cast<ControlBlock*>(base_);
 
-    // The version check matters: a control block left over from an older build
-    // has different field offsets, and reinterpreting it yields garbage.
-    const bool wrongVersion = block_->version.load(std::memory_order_acquire) != kRingVersion;
-
-    if (fresh || wrongVersion
-        || block_->magic.load(std::memory_order_acquire) != kRingMagic)
+    if (! fresh && (block_->magic.load(std::memory_order_acquire) != kRingMagic
+                    || block_->version.load(std::memory_order_relaxed) != kRingVersion))
+    {
+        close();
+        return false;
+    }
+    if (fresh)
     {
         new (block_) ControlBlock();
         block_->version.store(kRingVersion, std::memory_order_relaxed);

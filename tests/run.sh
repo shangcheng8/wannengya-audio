@@ -39,4 +39,9 @@ echo "== drift bridge: sample-rate change"
     tests/drift_ratechange_test.cpp shared/DriftBridge.cpp shared/Resampler.cpp
 "$OUT/drift_ratechange"
 
+echo "== shared ring: rate matrix, recovery, filtering and ownership"
+"$CXX" -std=c++17 -O2 $INC -o "$OUT/ring_stream" \
+    tests/ring_stream_test.cpp shared/RingBuffer.cpp shared/DriftBridge.cpp shared/Resampler.cpp
+"$OUT/ring_stream"
+
 echo "all tests passed"

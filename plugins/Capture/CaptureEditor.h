@@ -59,7 +59,8 @@ private:
     juce::Label footer;
 
     std::vector<AudioProcessInfo> processes;
-    std::vector<juce::Image> images;
+    int32_t shownPID = -1;
+    juce::String shownName;
     juce::Image logo;
 
     int statusTicks = 0;

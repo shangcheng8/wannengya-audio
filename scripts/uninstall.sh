@@ -1,49 +1,56 @@
 #!/bin/sh
 set -eu
 
-# Remove every installed component. Source and build output in the project
-# directory are left alone. Run as root: sudo sh scripts/uninstall.sh
+# Close DAWs first. Preview with sh scripts/uninstall.sh --dry-run.
+dry=0
+case "${1:-}" in
+    --dry-run) dry=1 ;;
+    "") [ "$(id -u)" = 0 ] || { echo "Run with sudo or use --dry-run." >&2; exit 1; } ;;
+    *) echo "Usage: $0 [--dry-run]" >&2; exit 2 ;;
+esac
+
+run() {
+    if [ "$dry" = 1 ]; then printf '%s\n' "$*"; else "$@"; fi
+}
 
 echo "Stopping agent"
-/usr/bin/pkill -f 'wannengya Agent.app/Contents/MacOS/wannengya Agent' 2>/dev/null || true
+run /usr/bin/pkill -f 'wannengya Agent.app/Contents/MacOS/wannengya Agent' || true
+run /bin/sleep 1
+
+# POSIX shm objects are not files. Use only the installed cleanup entry point,
+# as the console user, before removing the bundle. Older Agents lack this mode.
+user="$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || true)"
+if [ -n "$user" ] && [ "$user" != root ]; then
+    home="$(/usr/bin/dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | sed 's/^NFSHomeDirectory: //')"
+    for app in "/Applications/wannengya Agent.app" "$home/Applications/wannengya Agent.app"; do
+        bin="$app/Contents/MacOS/wannengya Agent"
+        [ -x "$bin" ] || continue
+        [ "$(/usr/bin/plutil -extract WNGCleanupSupported raw "$app/Contents/Info.plist" 2>/dev/null || true)" = true ] || continue
+        run /usr/bin/sudo -u "$user" -- "$bin" --cleanup-shm
+        break
+    done
+fi
 
 echo "Removing HAL driver"
 for name in Wannengya WannengyaIn12 WannengyaIn34 WannengyaIn56 WannengyaIn78 \
             WannengyaOut12 WannengyaOut34 WannengyaOut56 WannengyaOut78; do
-    rm -rf "/Library/Audio/Plug-Ins/HAL/$name.driver"
+    run /bin/rm -rf "/Library/Audio/Plug-Ins/HAL/$name.driver"
 done
 
 echo "Removing plug-ins and agent"
-rm -rf "/Library/Audio/Plug-Ins/VST3/wannengya Capture.vst3"
-rm -rf "/Library/Audio/Plug-Ins/VST3/wannengya Return.vst3"
-rm -rf "/Library/Audio/Plug-Ins/Components/wannengya Capture.component"
-rm -rf "/Library/Audio/Plug-Ins/Components/wannengya Return.component"
-rm -rf "/Applications/wannengya Agent.app"
-
-for home in /Users/*; do
-    [ -d "$home" ] || continue
-    rm -rf "$home/Applications/wannengya Agent.app"
-    rm -rf "$home/Library/Audio/Plug-Ins/VST3/wannengya Capture.vst3"
-    rm -rf "$home/Library/Audio/Plug-Ins/VST3/wannengya Return.vst3"
-    rm -rf "$home/Library/Audio/Plug-Ins/Components/wannengya Capture.component"
-    rm -rf "$home/Library/Audio/Plug-Ins/Components/wannengya Return.component"
+for prefix in "" /Users/*; do
+    if [ -n "$prefix" ]; then
+        [ -d "$prefix" ] && [ ! -L "$prefix" ] || continue
+    fi
+    for plugin in Capture Return; do
+        run /bin/rm -rf "$prefix/Library/Audio/Plug-Ins/VST3/wannengya $plugin.vst3"
+        run /bin/rm -rf "$prefix/Library/Audio/Plug-Ins/Components/wannengya $plugin.component"
+    done
+    run /bin/rm -rf "$prefix/Applications/wannengya Agent.app"
 done
 
-echo "Removing per-user shared memory"
-rm -f /tmp/macloopback_*.ring /tmp/wannengya_loop_*.ring 2>/dev/null || true
-
-CONSOLE_UID="$(/usr/bin/id -u "$(/usr/bin/stat -f %Su /dev/console)" 2>/dev/null || true)"
-if [ -n "$CONSOLE_UID" ]; then
-    for name in ctl tap ch channel ret; do
-        /bin/launchctl asuser "$CONSOLE_UID" /bin/sh -c "rm -f /dev/null" 2>/dev/null || true
-    done
-    # shm objects live in /var/run; drop this user's namespace entries.
-    ls /var/run/wannengya.* 2>/dev/null | while read -r f; do rm -f "$f"; done
-fi
-
 echo "Restarting core audio"
-/bin/launchctl kickstart -k system/com.apple.audio.coreaudiod 2>/dev/null \
-    || killall coreaudiod 2>/dev/null || true
-
-/usr/sbin/pkgutil --forget com.wannengya.installer >/dev/null 2>&1 || true
+run /bin/launchctl kickstart -k system/com.apple.audio.coreaudiod \
+    || run /usr/bin/killall coreaudiod || true
+run /usr/sbin/pkgutil --forget com.wannengya.installer || true
 echo "Done."

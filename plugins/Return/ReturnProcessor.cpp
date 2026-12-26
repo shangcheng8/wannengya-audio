@@ -16,48 +16,74 @@ ReturnProcessor::ReturnProcessor()
     setLatencySamples(0);
     openRings();
     startTimer(200);
-
-    if (auto* c = control())
-        c->returnHeartbeat.store(wng::nowNs(), std::memory_order_release);
 }
 
 ReturnProcessor::~ReturnProcessor()
 {
     stopTimer();
+    releaseResources();
 }
 
 wng::ControlBlock* ReturnProcessor::control() const noexcept
 {
-    return mapping.block();
+    return ringsOpen() ? mapping.block() : nullptr;
 }
 
 bool ReturnProcessor::openRings()
 {
-    mapping.open();
-    returnRing.open(wng::returnRingName()) || returnRing.create(wng::returnRingName(), wng::kDefaultRate);
-    return returnRing.isOpen();
+    // Publish all mappings once. A timer retry only opens missing objects,
+    // never unmaps memory in use by processBlock.
+    if (ringsOpen()) return true;
+    if (! mapping.open()) return false;
+    if (! returnRing.isOpen() && ! returnRing.open(wng::returnRingName())
+        && ! returnRing.create(wng::returnRingName(), wng::kDefaultRate))
+        return false;
+    ready.store(true, std::memory_order_release);
+    return true;
 }
 
 void ReturnProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
-    hostRate_ = sampleRate > 0 ? sampleRate : 48000.0;
-
-    scratch.assign(static_cast<size_t>(juce::jmax(samplesPerBlock, 2048)) * 2, 0.0f);
-
-    if (! returnRing.isOpen())
-        openRings();
-
-    if (returnRing.isOpen())
-    {
-        returnRing.setHostSampleRate(static_cast<uint32_t>(std::llround(hostRate_)));
-        returnRing.setSampleRate(static_cast<uint32_t>(std::llround(hostRate_)));
-    }
-
+    const juce::ScopedLock lock(stateLock);
+    releaseResources();
+    hostRate_.store(static_cast<uint32_t>(std::llround(sampleRate > 0 ? sampleRate : 48000.0)));
+    const auto frames = static_cast<size_t>(juce::jmax(samplesPerBlock, 2048));
+    scratch.assign(frames * 2, 0.0f);
+    if (! wng::supportedRate(hostRate())) return;
+    prepared.store(true, std::memory_order_release);
+    maintainEndpoint();
     wng::launchAgentIfNeeded();
-    publish();
 }
 
-void ReturnProcessor::releaseResources() {}
+void ReturnProcessor::releaseResources()
+{
+    const juce::ScopedLock lock(stateLock);
+    prepared.store(false, std::memory_order_release);
+    if (auto* c = control(); c && endpoint.owns(c->returnOwner))
+    {
+        c->returnHeartbeat.store(0, std::memory_order_release);
+        c->returnSeq.fetch_add(1, std::memory_order_release);
+        endpoint.release(c->returnOwner);
+    }
+}
+
+bool ReturnProcessor::occupied() const noexcept
+{
+    const auto* c = control();
+    return prepared.load() && c && ! endpoint.owns(c->returnOwner);
+}
+
+void ReturnProcessor::maintainEndpoint()
+{
+    if (! prepared.load() || ! openRings()) return;
+    auto* c = control();
+    const auto now = wng::nowNs();
+    const bool resume = ! endpoint.owns(c->returnOwner)
+                        || ! wng::liveBeat(c->returnHeartbeat.load(), now);
+    if (! endpoint.claim(c->returnOwner, now)) return;
+    if (resume) publish();
+    c->returnHeartbeat.store(now, std::memory_order_release);
+}
 
 bool ReturnProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
 {
@@ -73,33 +99,29 @@ void ReturnProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiB
     if (numSamples <= 0 || buffer.getNumChannels() < 2)
         return;
 
-    const auto rate = static_cast<uint32_t>(std::llround(hostRate_));
     auto* c = control();
-
-    if (c != nullptr)
+    if (! prepared.load() || ! c || ! endpoint.owns(c->returnOwner)
+        || ! returnRing.active() || c->returnApplied.load() != c->returnSeq.load())
     {
-        c->returnHostRate.store(rate, std::memory_order_relaxed);
-
-        if (returnRing.isOpen())
-            returnRing.setHostSampleRate(rate);
-    }
-
-    if (! returnRing.isOpen() || static_cast<size_t>(numSamples) * 2 > scratch.size())
+        level.store(0.0f, std::memory_order_relaxed);
         return;
+    }
 
     const auto* left = buffer.getReadPointer(0);
     const auto* right = buffer.getReadPointer(1);
-
     float peak = 0.0f;
-
-    for (int i = 0; i < numSamples; ++i)
+    const int capacity = static_cast<int>(scratch.size() / 2);
+    for (int offset = 0; offset < numSamples; offset += capacity)
     {
-        scratch[static_cast<size_t>(i) * 2] = left[i];
-        scratch[static_cast<size_t>(i) * 2 + 1] = right[i];
-        peak = std::max(peak, std::max(std::abs(left[i]), std::abs(right[i])));
+        const int n = std::min(numSamples - offset, capacity);
+        for (int i = 0; i < n; ++i)
+        {
+            scratch[2 * i] = left[offset + i];
+            scratch[2 * i + 1] = right[offset + i];
+            peak = std::max(peak, std::max(std::abs(left[offset + i]), std::abs(right[offset + i])));
+        }
+        returnRing.write(scratch.data(), static_cast<uint32_t>(n));
     }
-
-    returnRing.write(scratch.data(), static_cast<uint32_t>(numSamples));
     level.store(peak, std::memory_order_relaxed);
     written.fetch_add(static_cast<uint64_t>(numSamples), std::memory_order_relaxed);
 }
@@ -118,7 +140,7 @@ void ReturnProcessor::getStateInformation(juce::MemoryBlock& destData)
         state.setProperty("pair", savedPair, nullptr);
     }
 
-    juce::MemoryOutputStream stream(destData, true);
+    juce::MemoryOutputStream stream(destData, false);
     state.writeToStream(stream);
 }
 
@@ -154,67 +176,29 @@ int ReturnProcessor::selectedPair() const noexcept
 
 void ReturnProcessor::publish()
 {
+    const juce::ScopedLock lock(stateLock);
     auto* c = control();
-
-    if (c == nullptr)
-        return;
-
-    int pair = wng::kDefaultReturnPair;
-
-    {
-        const juce::ScopedLock lock(stateLock);
-        pair = juce::jlimit(0, wng::kDevicePairs - 1, savedPair);
-    }
-
-    c->returnPair.store(pair, std::memory_order_relaxed);
-    c->returnHostRate.store(static_cast<uint32_t>(std::llround(hostRate_)), std::memory_order_relaxed);
+    if (! prepared.load() || ! c || ! endpoint.owns(c->returnOwner)) return;
+    c->returnApplied.store(0);
+    returnRing.beginSession();
+    returnRing.setHostSampleRate(hostRate());
+    returnRing.setSampleRate(hostRate());
+    c->returnPair.store(savedPair);
+    c->returnHostRate.store(hostRate());
     c->returnSeq.fetch_add(1, std::memory_order_release);
 }
 
 void ReturnProcessor::timerCallback()
 {
-    if (auto* c = control())
-        {
-        c->returnHeartbeat.store(wng::nowNs(), std::memory_order_release);
-        c->returnHostRate.store(static_cast<uint32_t>(std::llround(hostRate_)),
-                                std::memory_order_relaxed);
-    }
-
-    if (! returnRing.isOpen())
-    {
-        if (++reconnectTicks >= 10)
-        {
-            reconnectTicks = 0;
-            openRings();
-        }
-    }
-    else
-    {
-        reconnectTicks = 0;
-
-        if (auto* c = control())
-            c->returnHostRate.store(static_cast<uint32_t>(std::llround(hostRate_)),
-                                    std::memory_order_relaxed);
-    }
-
-    if (! agentAlive())
-    {
-        if (++launchTicks >= 10)
-        {
-            launchTicks = 0;
-            wng::launchAgentIfNeeded();
-        }
-    }
-    else
+    const juce::ScopedLock lock(stateLock);
+    if (! prepared.load()) return;
+    maintainEndpoint();
+    if (agentAlive()) launchTicks = 0;
+    else if (++launchTicks >= 10)
     {
         launchTicks = 0;
+        wng::launchAgentIfNeeded();
     }
-}
-
-void ReturnProcessor::reconnect()
-{
-    openRings();
-    publish();
 }
 
 bool ReturnProcessor::agentAlive() const noexcept
@@ -253,7 +237,7 @@ float ReturnProcessor::outputPeak() const noexcept
 
 uint32_t ReturnProcessor::sampleRate() const noexcept
 {
-    return static_cast<uint32_t>(std::llround(hostRate_));
+    return hostRate();
 }
 
 #ifndef WNG_PREVIEW

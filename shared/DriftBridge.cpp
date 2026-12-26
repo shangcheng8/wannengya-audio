@@ -34,16 +34,28 @@ void DriftBridge::reset(uint32_t sampleRate, uint32_t bufferCapacity)
     ratioPpm_.store(0, std::memory_order_relaxed);
 
     resampler_.reset();
-    resampler_.reserve(kScratchFrames * 4);
+    resampler_.reserve(capacity_);
     baseStep_ = 1.0;
+    flush();
+}
+
+void DriftBridge::flush() noexcept
+{
+    writeFrames_.store(0, std::memory_order_relaxed);
+    readFrames_.store(0, std::memory_order_relaxed);
+    ratioPpm_.store(0, std::memory_order_relaxed);
+    resampler_.reset();
     resampler_.setStep(baseStep_);
     lastStep_ = baseStep_;
     integral_ = 0.0;
-    integralSamples_ = 0;
     processedFrames_ = 0;
     lastControllerFrames_ = 0;
     primed_ = false;
-    starveBlocks_ = 0;
+}
+
+uint32_t DriftBridge::inputFramesFor(uint32_t outFrames) const noexcept
+{
+    return static_cast<uint32_t>(std::ceil(static_cast<double>(outFrames) * lastStep_));
 }
 
 void DriftBridge::setInputRate(uint32_t inputRate)
@@ -58,9 +70,7 @@ void DriftBridge::setInputRate(uint32_t inputRate)
         return;
 
     baseStep_ = step;
-    resampler_.setStep(baseStep_);
-    lastStep_ = baseStep_;
-    integral_ = 0.0;
+    flush();
 }
 
 void DriftBridge::setTarget(uint32_t frames, uint32_t toleranceFrames)
@@ -79,6 +89,14 @@ void DriftBridge::push(const float* interleaved, uint32_t frames)
 {
     if (interleaved == nullptr || frames == 0)
         return;
+
+    if (frames > capacity_ - kMargin)
+    {
+        const auto skip = frames - (capacity_ - kMargin);
+        interleaved += static_cast<size_t>(skip) * 2;
+        frames -= skip;
+        overruns_.fetch_add(skip, std::memory_order_relaxed);
+    }
 
     uint32_t w = writeFrames_.load(std::memory_order_relaxed);
     const uint32_t r = readFrames_.load(std::memory_order_acquire);
@@ -144,11 +162,19 @@ void DriftBridge::fillSilence(float* interleaved, uint32_t frames)
 
 void DriftBridge::updateController()
 {
-    const uint32_t bufferedFrames = buffered();
+    // A 2048-frame producer feeding a 128-frame host delivers a sawtooth
+    // even at identical clocks. Control the floor over several bursts, not
+    // the mid-burst peak, or the controller drains the reserve every cycle.
+    lowWater_ = std::min(lowWater_, buffered());
+    if (processedFrames_ - lastControllerFrames_ < sampleRate_ / 4) return;
+    const auto bufferedFrames = lowWater_;
+    lowWater_ = UINT32_MAX;
     const double error = static_cast<double>(target_) - static_cast<double>(bufferedFrames);
 
     const double seconds = static_cast<double>(processedFrames_ - lastControllerFrames_)
                            / static_cast<double>(sampleRate_);
+
+    lastControllerFrames_ = processedFrames_;
 
     // Slow integral absorbs the steady-state offset of the proportional term
     // without letting a block-level measurement noise wind it up.
@@ -167,7 +193,7 @@ void DriftBridge::updateController()
 
     // step = input frames per output frame. Error is (target - buffered), so a
     // full buffer makes it negative and must *raise* the step to drain it.
-    lastStep_ = baseStep_ - correction;
+    lastStep_ = baseStep_ * (1.0 - correction);
     resampler_.setStep(lastStep_);
     ratioPpm_.store(static_cast<int32_t>(std::lround(correction * 1.0e6)),
                     std::memory_order_relaxed);
@@ -183,16 +209,27 @@ void DriftBridge::pull(float* interleaved, uint32_t frames)
         // Let the producer build the standing buffer before the first real
         // block so playback starts at the target latency rather than
         // underrunning on every callback.
-        if (buffered() < target_ + frames + SincResampler::kTaps)
+        const uint32_t need = target_ + inputFramesFor(frames) + SincResampler::kTaps;
+        const uint32_t queued = buffered();
+        if (queued < need)
         {
             fillSilence(interleaved, frames);
             underruns_.fetch_add(frames, std::memory_order_relaxed);
             return;
         }
 
+        // A large callback can overshoot the startup threshold by an entire
+        // block. Trim only before playback, never skip samples mid-stream.
+        // Leave 32 frames for the first top-up below.
+        if (queued > need + 32)
+        {
+            const auto r = readFrames_.load(std::memory_order_relaxed);
+            readFrames_.store((r + queued - need - 32) % capacity_, std::memory_order_release);
+        }
         primed_ = true;
         processedFrames_ = 0;
         lastControllerFrames_ = 0;
+        lowWater_ = UINT32_MAX;
         integral_ = 0.0;
         resampler_.reset();
     }
@@ -200,8 +237,7 @@ void DriftBridge::pull(float* interleaved, uint32_t frames)
     // Keep a constant look-ahead inside the interpolator: each block consumes
     // about frames*step input and gets topped up to frames*step + kTaps, so the
     // interpolator's internal level - and therefore the ring level - is stable.
-    const uint32_t required = static_cast<uint32_t>(std::ceil(
-        static_cast<double>(frames) * lastStep_)) + static_cast<uint32_t>(SincResampler::kTaps);
+    const uint32_t required = inputFramesFor(frames) + SincResampler::kTaps;
 
     while (resampler_.buffered() < required)
     {
@@ -233,7 +269,6 @@ void DriftBridge::pull(float* interleaved, uint32_t frames)
     }
 
     updateController();
-    lastControllerFrames_ = processedFrames_;
 }
 
 } // namespace wng

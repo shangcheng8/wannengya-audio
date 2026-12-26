@@ -33,80 +33,82 @@ CaptureProcessor::CaptureProcessor()
     setLatencySamples(0);
     openRings();
     startTimer(kControlTimerMs);
-
-    // Announce ourselves immediately: the Agent uses this heartbeat to know a
-    // plug-in is alive and to release a tap whose owner disappeared.
-    if (auto* c = control())
-        c->captureHeartbeat.store(wng::nowNs(), std::memory_order_release);
 }
 
 CaptureProcessor::~CaptureProcessor()
 {
     stopTimer();
-
-    // The heartbeat also expires on its own; this is just the fast path.
-    // Leaving a tap running (and the App muted) after the plug-in unloads would
-    // be worse than a silent tail, so release the App selection explicitly.
-    if (auto* c = control())
-    {
-        if (c->appPID.load(std::memory_order_relaxed) > 0)
-        {
-            c->appPID.store(-1, std::memory_order_relaxed);
-            c->appObjectID.store(0, std::memory_order_relaxed);
-            c->mode.store(static_cast<uint32_t>(wng::CaptureMode::Off), std::memory_order_relaxed);
-            c->captureSeq.fetch_add(1, std::memory_order_release);
-        }
-    }
+    releaseResources();
 }
-
-//==================================================================================================
-#pragma mark Setup
-//==================================================================================================
 
 wng::ControlBlock* CaptureProcessor::control() const noexcept
 {
-    return mapping.block();
+    return ringsOpen() ? mapping.block() : nullptr;
 }
 
 bool CaptureProcessor::openRings()
 {
-    mapping.open();
-
-    tapRing.open(wng::tapRingName()) || tapRing.create(wng::tapRingName(), wng::kDefaultRate);
-    channelRing.open(wng::channelRingName()) || channelRing.create(wng::channelRingName(), wng::kDefaultRate);
-
-    return tapRing.isOpen() && channelRing.isOpen();
+    // Publish all mappings once. A timer retry only opens missing objects,
+    // never unmaps memory in use by processBlock.
+    if (ringsOpen()) return true;
+    if (! mapping.open()) return false;
+    if (! tapRing.isOpen() && ! tapRing.open(wng::tapRingName())
+        && ! tapRing.create(wng::tapRingName(), wng::kDefaultRate))
+        return false;
+    if (! channelRing.isOpen() && ! channelRing.open(wng::channelRingName())
+        && ! channelRing.create(wng::channelRingName(), wng::kDefaultRate))
+        return false;
+    ready.store(true, std::memory_order_release);
+    return true;
 }
 
 void CaptureProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
-    hostRate_ = sampleRate > 0 ? sampleRate : 48000.0;
-
+    const juce::ScopedLock lock(stateLock);
+    releaseResources();
+    hostRate_.store(static_cast<uint32_t>(std::llround(sampleRate > 0 ? sampleRate : 48000.0)));
     const auto frames = static_cast<size_t>(juce::jmax(samplesPerBlock, 2048));
     tapScratch.assign(frames * 2, 0.0f);
     channelScratch.assign(frames * 2, 0.0f);
-    readScratch.assign(frames * 2, 0.0f);
-
-    const auto rate = static_cast<uint32_t>(std::llround(hostRate_));
-    tapBridge.reset(rate);
-    channelBridge.reset(rate);
-    tapBridge.setTarget(wng::kTargetFrames);
-    channelBridge.setTarget(wng::kTargetFrames);
-
-    if (! ringsOpen())
-        openRings();
-
-    if (tapRing.isOpen())
-        tapRing.setHostSampleRate(rate);
-
-    if (channelRing.isOpen())
-        channelRing.setHostSampleRate(rate);
-
+    tapStream.prepare(hostRate());
+    channelStream.prepare(hostRate());
+    if (! wng::supportedRate(hostRate())) return;
+    prepared.store(true, std::memory_order_release);
+    maintainEndpoint();
     wng::launchAgentIfNeeded();
-    publish();
 }
 
-void CaptureProcessor::releaseResources() {}
+void CaptureProcessor::releaseResources()
+{
+    const juce::ScopedLock lock(stateLock);
+    prepared.store(false, std::memory_order_release);
+    if (auto* c = control(); c && endpoint.owns(c->captureOwner))
+    {
+        c->mode.store(0, std::memory_order_relaxed);
+        c->appPID.store(-1, std::memory_order_relaxed);
+        c->captureHeartbeat.store(0, std::memory_order_release);
+        c->captureSeq.fetch_add(1, std::memory_order_release);
+        endpoint.release(c->captureOwner);
+    }
+}
+
+bool CaptureProcessor::occupied() const noexcept
+{
+    const auto* c = control();
+    return prepared.load() && c && ! endpoint.owns(c->captureOwner);
+}
+
+void CaptureProcessor::maintainEndpoint()
+{
+    if (! prepared.load() || ! openRings()) return;
+    auto* c = control();
+    const auto now = wng::nowNs();
+    const bool resume = ! endpoint.owns(c->captureOwner)
+                        || ! wng::liveBeat(c->captureHeartbeat.load(), now);
+    if (! endpoint.claim(c->captureOwner, now)) return;
+    if (resume) publish();
+    c->captureHeartbeat.store(now, std::memory_order_release);
+}
 
 bool CaptureProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
 {
@@ -121,47 +123,6 @@ bool CaptureProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
 #pragma mark Audio
 //==================================================================================================
 
-void CaptureProcessor::pump(bool wantApp, bool wantChannel, uint32_t frames)
-{
-    if (tapRing.isOpen())
-    {
-        const uint32_t available = tapRing.available();
-
-        if (wantApp && available > 0)
-        {
-            const uint32_t take = std::min(available, frames + 64);
-
-            if (static_cast<size_t>(take) * 2 <= readScratch.size())
-            {
-                tapRing.read(readScratch.data(), take);
-                tapBridge.push(readScratch.data(), take);
-            }
-        }
-
-        if (wantApp && tapRing.sampleRate() != 0)
-            tapBridge.setInputRate(tapRing.sampleRate());
-    }
-
-    if (channelRing.isOpen())
-    {
-        const uint32_t available = channelRing.available();
-
-        if (wantChannel && available > 0)
-        {
-            const uint32_t take = std::min(available, frames + 64);
-
-            if (static_cast<size_t>(take) * 2 <= readScratch.size())
-            {
-                channelRing.read(readScratch.data(), take);
-                channelBridge.push(readScratch.data(), take);
-            }
-        }
-
-        if (wantChannel && channelRing.sampleRate() != 0)
-            channelBridge.setInputRate(channelRing.sampleRate());
-    }
-}
-
 void CaptureProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     const int numSamples = buffer.getNumSamples();
@@ -175,7 +136,8 @@ void CaptureProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
 
     auto* c = control();
 
-    if (c == nullptr || static_cast<size_t>(numSamples) * 2 > tapScratch.size())
+    if (! prepared.load(std::memory_order_acquire) || ! c || ! endpoint.owns(c->captureOwner)
+        || c->captureApplied.load() != c->captureSeq.load() || buffer.getNumChannels() == 0)
     {
         outputPeakValue.store(0.0f, std::memory_order_relaxed);
         return;
@@ -187,45 +149,25 @@ void CaptureProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
     const bool wantChannel = rawMode == static_cast<uint32_t>(wng::CaptureMode::Channel)
                              || rawMode == static_cast<uint32_t>(wng::CaptureMode::Both);
 
-    pump(wantApp, wantChannel, static_cast<uint32_t>(numSamples));
-
-    // The bridge converts between the tap's rate and the host rate on its own
-    // (tapBridge.setInputRate above). Never blank this path just because the
-    // two rates differ: after a sample-rate switch that is exactly the state
-    // the app is in until the tap is rebuilt.
-    if (wantApp && tapRing.isOpen())
-        tapBridge.pull(tapScratch.data(), static_cast<uint32_t>(numSamples));
-    else
-        std::fill(tapScratch.begin(), tapScratch.begin() + numSamples * 2, 0.0f);
-
-    if (wantChannel && channelRing.isOpen())
-        channelBridge.pull(channelScratch.data(), static_cast<uint32_t>(numSamples));
-    else
-        std::fill(channelScratch.begin(), channelScratch.begin() + numSamples * 2, 0.0f);
-
     auto* left = buffer.getWritePointer(0);
     auto* right = buffer.getNumChannels() > 1 ? buffer.getWritePointer(1) : nullptr;
 
     float peak = 0.0f;
 
-    for (int i = 0; i < numSamples; ++i)
+    const int capacity = static_cast<int>(tapScratch.size() / 2);
+    for (int offset = 0; offset < numSamples; offset += capacity)
     {
-        const float l = tapScratch[static_cast<size_t>(i) * 2] + channelScratch[static_cast<size_t>(i) * 2];
-        const float r = tapScratch[static_cast<size_t>(i) * 2 + 1] + channelScratch[static_cast<size_t>(i) * 2 + 1];
-
-        if (right != nullptr)
+        const auto n = std::min(numSamples - offset, capacity);
+        if (wantApp) tapStream.render(tapRing, tapScratch.data(), n);
+        if (wantChannel) channelStream.render(channelRing, channelScratch.data(), n);
+        for (int i = 0; i < n; ++i)
         {
-            // No clamp: float32 all the way through, so a hot App keeps its
-            // transients instead of being flattened here.
-            left[i] = l;
-            right[i] = r;
+            const auto pos = static_cast<size_t>(i) * 2;
+            const float l = (wantApp ? tapScratch[pos] : 0.f) + (wantChannel ? channelScratch[pos] : 0.f);
+            const float r = (wantApp ? tapScratch[pos + 1] : 0.f) + (wantChannel ? channelScratch[pos + 1] : 0.f);
+            left[offset + i] = right ? l : (l + r) * 0.5f;
+            if (right) right[offset + i] = r;
             peak = std::max(peak, std::max(std::abs(l), std::abs(r)));
-        }
-        else
-        {
-            const float mono = (l + r) * 0.5f;
-            left[i] = mono;
-            peak = std::max(peak, std::abs(mono));
         }
     }
 
@@ -292,7 +234,7 @@ void CaptureProcessor::setStateInformation(const void* data, int sizeInBytes)
 
     const auto bundleID = stream.readString();
     const auto name = stream.readString();
-    const auto pid = stream.readInt();
+    stream.readInt(); // A PID persisted by a previous session is never an identity.
     const auto pair = stream.readInt();
     const auto usePair = stream.readBool();
 
@@ -302,11 +244,13 @@ void CaptureProcessor::setStateInformation(const void* data, int sizeInBytes)
     const juce::ScopedLock lock (stateLock);
     savedBundleID = bundleID;
     savedName = name;
-    savedPID = pid;
+    savedPID = -1;
+    selectedObject = 0;
     savedPair = juce::jlimit (0, wng::kDevicePairs - 1, pair);
     savedUsePair = usePair;
-    restorePending = true;
+    restorePending = bundleID.isNotEmpty();
     lastRestoreMs = 0;
+    publish();
 }
 
 //==================================================================================================
@@ -325,6 +269,7 @@ void CaptureProcessor::selectApp(int32_t pid, const juce::String& bundleID, cons
     {
         const juce::ScopedLock lock(stateLock);
         savedPID = pid;
+        selectedObject = pid > 0 ? processObjectForPID(pid) : 0;
         savedBundleID = supported ? bundleID : juce::String();
         savedName = supported ? name : juce::String();
         restorePending = false;
@@ -343,7 +288,6 @@ void CaptureProcessor::setUsePair(bool use)
     {
         const juce::ScopedLock lock(stateLock);
         savedUsePair = use;
-        restorePending = false;
     }
 
     publish();
@@ -355,7 +299,6 @@ void CaptureProcessor::selectPair(int pairIndex)
         const juce::ScopedLock lock(stateLock);
         savedPair = juce::jlimit(0, wng::kDevicePairs - 1, pairIndex);
         savedUsePair = true;
-        restorePending = false;
     }
 
     publish();
@@ -363,193 +306,72 @@ void CaptureProcessor::selectPair(int pairIndex)
 
 void CaptureProcessor::publish()
 {
+    const juce::ScopedLock lock(stateLock);
     auto* c = control();
+    if (! prepared.load() || ! c || ! endpoint.owns(c->captureOwner)) return;
 
-    if (c == nullptr)
-        return;
-
-    juce::String bundleID;
-    juce::String name;
-    int32_t pid = -1;
-    int pair = wng::kDefaultCapturePair;
-    bool usePair = true;
-
-    {
-        const juce::ScopedLock lock(stateLock);
-        bundleID = savedBundleID;
-        name = savedName;
-        pid = savedPID;
-        pair = juce::jlimit(0, wng::kDevicePairs - 1, savedPair);
-        usePair = savedUsePair;
-    }
-
-    const auto rate = static_cast<uint32_t>(std::llround(hostRate_));
-
-    c->appPID.store(pid, std::memory_order_relaxed);
-    c->appObjectID.store(pid > 0 ? processObjectForPID(pid) : 0u, std::memory_order_relaxed);
-    c->capturePair.store(pair, std::memory_order_relaxed);
-    c->hostRate.store(rate, std::memory_order_relaxed);
-    wng::copyText(c->appBundleID, sizeof(c->appBundleID), bundleID.toStdString());
-    wng::copyText(c->appName, sizeof(c->appName), name.toStdString());
-    c->mode.store(static_cast<uint32_t>(modeFor(pid > 0, usePair)), std::memory_order_relaxed);
+    const bool app = savedPID > 0 && ! restorePending && wng::systemSupportsAppCapture();
+    c->captureApplied.store(0);
+    c->appPID.store(app ? savedPID : -1);
+    c->appObjectID.store(app ? selectedObject : 0);
+    c->capturePair.store(savedPair);
+    c->hostRate.store(hostRate());
+    c->appBundleID.set(savedBundleID.toStdString());
+    c->appName.set(savedName.toStdString());
+    c->mode.store(static_cast<uint32_t>(modeFor(app, savedUsePair)));
+    tapRing.setHostSampleRate(hostRate());
+    channelRing.setHostSampleRate(hostRate());
     c->captureSeq.fetch_add(1, std::memory_order_release);
-
-    if (tapRing.isOpen())
-        tapRing.setHostSampleRate(rate);
-
-    if (channelRing.isOpen())
-        channelRing.setHostSampleRate(rate);
 }
 
 void CaptureProcessor::restore()
 {
-    juce::String bundleID;
-    juce::String name;
-    int32_t pid = -1;
+    if (! wng::systemSupportsAppCapture() || savedBundleID.isEmpty()) return;
+    if (! restorePending && tapFault() != wng::Fault::ProcessGone) return;
 
+    const auto now = juce::Time::getMillisecondCounter();
+    if (lastRestoreMs && now - lastRestoreMs < 1500) return;
+    lastRestoreMs = now;
+    const auto processes = listAudioProcesses();
+    for (const auto& process : processes)
     {
-        const juce::ScopedLock lock(stateLock);
-
-        if (! restorePending)
+        if (juce::String::fromUTF8(process.bundleID.c_str()) == savedBundleID)
+        {
+            // Active processes sort first. Never fall back to a reused PID.
+            savedPID = process.pid;
+            selectedObject = process.objectID;
+            restorePending = false;
+            publish();
             return;
-
-        const auto now = juce::Time::getMillisecondCounter();
-
-        if (lastRestoreMs != 0 && now - lastRestoreMs < 3000)
-            return;
-
-        lastRestoreMs = now;
-        bundleID = savedBundleID;
-        name = savedName;
-        pid = savedPID;
+        }
     }
-
-    bool resolved = false;
-
-    if (pid > 0 || bundleID.isNotEmpty())
+    if (! restorePending)
     {
-        const auto processes = listAudioProcesses(false);
-        const AudioProcessInfo* match = nullptr;
-
-        if (bundleID.isNotEmpty())
-        {
-            for (const auto& process : processes)
-            {
-                if (juce::String::fromUTF8(process.bundleID.c_str()) != bundleID)
-                    continue;
-
-                if (match == nullptr || (process.audioRunning && ! match->audioRunning))
-                    match = &process;
-            }
-        }
-
-        if (match == nullptr && pid > 0)
-        {
-            for (const auto& process : processes)
-            {
-                if (process.pid == pid)
-                {
-                    match = &process;
-                    break;
-                }
-            }
-        }
-
-        if (match != nullptr)
-        {
-            selectApp(match->pid,
-                      juce::String::fromUTF8(match->bundleID.c_str()),
-                      name.isNotEmpty() ? name : juce::String::fromUTF8(match->name.c_str()));
-            resolved = true;
-        }
+        savedPID = -1;
+        selectedObject = 0;
+        restorePending = true;
+        publish();
     }
-
-    {
-        const juce::ScopedLock lock(stateLock);
-        restorePending = ! resolved && pid > 0;   // keep trying if the App is not up yet
-    }
-
-    publish();
 }
-
-//==================================================================================================
-#pragma mark Timer
-//==================================================================================================
 
 void CaptureProcessor::timerCallback()
 {
-    if (! ringsOpen())
-    {
-        if (++reconnectTicks >= 10)
-        {
-            reconnectTicks = 0;
-            openRings();
-        }
-    }
-    else
-    {
-        reconnectTicks = 0;
-    }
-
-    if (auto* c = control())
-        c->captureHeartbeat.store(wng::nowNs(), std::memory_order_release);
-
-    restore();
-
-    const auto rate = static_cast<uint32_t>(std::llround(hostRate_));
-
-    if (tapRing.isOpen())
-        tapRing.setHostSampleRate(rate);
-
-    if (channelRing.isOpen())
-        channelRing.setHostSampleRate(rate);
-
-    if (! agentAlive())
-    {
-        if (++launchTicks >= kLaunchIntervalTicks)
-        {
-            launchTicks = 0;
-            wng::launchAgentIfNeeded();
-        }
-    }
-    else
+    const juce::ScopedLock lock(stateLock);
+    if (! prepared.load()) return;
+    maintainEndpoint();
+    if (ringsOpen() && ! occupied()) restore();
+    if (agentAlive()) launchTicks = 0;
+    else if (++launchTicks >= kLaunchIntervalTicks)
     {
         launchTicks = 0;
-    }
-
-    // Process object IDs change when the App starts a new audio session even
-    // while the pid stays the same.
-    if (auto* c = control())
-    {
-        const int32_t pid = c->appPID.load(std::memory_order_relaxed);
-
-        if (pid > 0)
-        {
-            const uint32_t object = processObjectForPID(pid);
-
-            if (object != 0 && object != c->appObjectID.load(std::memory_order_relaxed))
-            {
-                c->appObjectID.store(object, std::memory_order_relaxed);
-                c->captureSeq.fetch_add(1, std::memory_order_release);
-            }
-        }
+        wng::launchAgentIfNeeded();
     }
 }
-
-void CaptureProcessor::reconnect()
-{
-    openRings();
-    publish();
-}
-
-//==================================================================================================
-#pragma mark Status
-//==================================================================================================
 
 bool CaptureProcessor::appSelected() const noexcept
 {
     const juce::ScopedLock lock(stateLock);
-    return savedPID > 0;
+    return savedPID > 0 || restorePending;
 }
 
 bool CaptureProcessor::pairSelected() const noexcept
@@ -686,7 +508,7 @@ uint32_t CaptureProcessor::tapRate() const noexcept
 
 uint32_t CaptureProcessor::channelRate() const noexcept
 {
-    return channelRing.isOpen() ? channelRing.sampleRate() : 0u;
+    return ringsOpen() ? channelRing.sampleRate() : 0u;
 }
 
 float CaptureProcessor::tapGain() const noexcept
@@ -697,12 +519,12 @@ float CaptureProcessor::tapGain() const noexcept
 
 int CaptureProcessor::driftPPM() const noexcept
 {
-    return static_cast<int>(std::lround(tapBridge.appliedRatioPPM()));
+    return static_cast<int>(std::lround(tapStream.bridge.appliedRatioPPM()));
 }
 
 uint64_t CaptureProcessor::underruns() const noexcept
 {
-    return tapBridge.underruns() + channelBridge.underruns();
+    return tapStream.bridge.underruns() + channelStream.bridge.underruns();
 }
 
 #ifndef WNG_PREVIEW

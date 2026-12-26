@@ -3,7 +3,7 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-1.0.8}"
+VERSION="${VERSION:-1.0.9}"
 BUILD_DIR="${BUILD_DIR:-build-release}"
 CMAKE="${CMAKE:-third_party/cmake-3.31.6-macos-universal/CMake.app/Contents/bin/cmake}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
@@ -49,16 +49,17 @@ CODESIGN_IDENTITY="$APP_IDENTITY" "$CMAKE" -S . -B "$BUILD_DIR" -G "Unix Makefil
     -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
     -DWNG_SKIP_PLUGIN_COPY=ON
 
-CODESIGN_IDENTITY="$APP_IDENTITY" "$CMAKE" --build "$BUILD_DIR" -j "$JOBS"
+CODESIGN_IDENTITY="$APP_IDENTITY" "$CMAKE" --build "$BUILD_DIR" -j "$JOBS" --target \
+    WannengyaAgent WannengyaCapture_VST3 WannengyaCapture_AU WannengyaReturn_VST3 WannengyaReturn_AU
 CODESIGN_IDENTITY="$APP_IDENTITY" sh cmake/postprocess_agent.sh "$BUILD_DIR/agent/wannengya Agent.app"
-CODESIGN_IDENTITY="$APP_IDENTITY" sh scripts/build_driver.sh
+CODESIGN_IDENTITY="$APP_IDENTITY" BUILD="$BUILD_DIR" sh scripts/build_driver.sh
 
 AGENT="$BUILD_DIR/agent/wannengya Agent.app"
 CAPTURE="$BUILD_DIR/WannengyaCapture_artefacts/Release/VST3/wannengya Capture.vst3"
 RETURN="$BUILD_DIR/WannengyaReturn_artefacts/Release/VST3/wannengya Return.vst3"
 CAPTURE_AU="$BUILD_DIR/WannengyaCapture_artefacts/Release/AU/wannengya Capture.component"
 RETURN_AU="$BUILD_DIR/WannengyaReturn_artefacts/Release/AU/wannengya Return.component"
-DRIVER="$PWD/build/drivers/Wannengya.driver"
+DRIVER="$BUILD_DIR/drivers/Wannengya.driver"
 
 for artifact in "$AGENT" "$CAPTURE" "$RETURN" "$CAPTURE_AU" "$RETURN_AU" "$DRIVER"; do
     if [ ! -e "$artifact" ]; then
@@ -132,16 +133,8 @@ find "$STAGE" -name '._*' -delete
 find "$STAGE" -name '.DS_Store' -delete
 /usr/bin/xattr -cr "$STAGE" 2>/dev/null || true
 
-# PackageKit installs the payload as root:wheel; matching that here keeps the
-# tree we sign identical to the tree that lands on disk. chown needs root, so
-# it goes through sudo when available and is skipped otherwise - the installed
-# files are root-owned either way because pkgbuild records the payload owner.
-if [ "$(id -u)" = "0" ]; then
-    /usr/sbin/chown -R root:wheel "$STAGE" || true
-else
-    sudo -n /usr/sbin/chown -R root:wheel "$STAGE" 2>/dev/null \
-        || echo "note: staging tree stays owned by $(id -un); the installed payload is still root:wheel"
-fi
+# pkgbuild --ownership recommended sets installer ownership. Keep the
+# staging files owned by the developer so rebuilds never need sudo.
 /bin/chmod -R go-w "$STAGE" 2>/dev/null || true
 
 cp scripts/pkg-preinstall "$SCRIPTS/preinstall"

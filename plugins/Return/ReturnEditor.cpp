@@ -153,6 +153,16 @@ void ReturnEditor::resized()
 
 void ReturnEditor::updateStatus()
 {
+    if (processor.occupied() || ! supportedRate(processor.hostRate()))
+    {
+        agentDot.setState(true, warning);
+        agentLabel.setText(zh("待命"), juce::dontSendNotification);
+        meter.setLevel(0.f);
+        monitor.setText(zh("当前实例未回传"), juce::dontSendNotification);
+        footer.setText(processor.occupied() ? zh("另一条轨道正在回传，释放后自动接管")
+                                            : zh("请将工程设为 44.1 或 48 kHz"), juce::dontSendNotification);
+        return;
+    }
     const bool alive = processor.agentAlive();
     const auto state = processor.returnState();
     const int pair = processor.selectedPair();

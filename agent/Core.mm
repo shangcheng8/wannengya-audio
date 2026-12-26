@@ -26,67 +26,7 @@
 
 namespace {
 
-constexpr uint64_t kHeartbeatTimeout = 2'000'000'000ull;
 constexpr uint64_t kRetryInterval = 2'000'000'000ull;
-
-// A plug-in that is unloaded, or a DAW that has quit, stops beating. The shared
-// block outlives both, so a stale beat means "nobody wants this path" - not
-// "retry forever".
-constexpr uint64_t kPluginTimeout = 5'000'000'000ull;
-
-// The control block is a second shm object; it holds no audio, only atomics.
-struct ControlMapping
-{
-    int fd = -1;
-    void* base = nullptr;
-    size_t size = 0;
-    wng::ControlBlock* block = nullptr;
-
-    bool open()
-    {
-        if (block != nullptr)
-            return true;
-
-        size = sizeof(wng::ControlBlock);
-        const std::string name = wng::controlName();
-
-        fd = ::shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
-
-        if (fd >= 0)
-        {
-            ::fchmod(fd, 0600);
-            ::ftruncate(fd, static_cast<off_t>(size));
-        }
-        else
-        {
-            fd = ::shm_open(name.c_str(), O_RDWR, 0600);
-        }
-
-        if (fd < 0)
-            return false;
-
-        base = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-
-        if (base == MAP_FAILED)
-        {
-            base = nullptr;
-            ::close(fd);
-            fd = -1;
-            return false;
-        }
-
-        block = static_cast<wng::ControlBlock*>(base);
-
-        if (block->magic.load(std::memory_order_acquire) != wng::kRingMagic)
-        {
-            new (block) wng::ControlBlock();
-            block->version.store(wng::kRingVersion, std::memory_order_relaxed);
-            block->magic.store(wng::kRingMagic, std::memory_order_release);
-        }
-
-        return true;
-    }
-};
 
 std::string pairUID(int index)
 {
@@ -104,7 +44,7 @@ std::string pairInputUID(int index)
 
 struct Core::Impl
 {
-    ControlMapping control;
+    wng::ControlMapping control;
     wng::RingBuffer tapRing;
     wng::RingBuffer channelRing;
     wng::RingBuffer returnRing;
@@ -119,11 +59,12 @@ struct Core::Impl
     int32_t appliedPID = 0;
     int32_t appliedCapturePair = -1;
     int32_t appliedReturnPair = -1;
-    uint32_t appliedCaptureRate = 0;
-    uint32_t appliedReturnRate = 0;
     uint32_t appliedCaptureHostRate = 0;
+    uint32_t channelHostRate = 0;
+    uint32_t returnHostRate = 0;
 
-    uint64_t lastHeartbeat = 0;
+    bool captureLive = false;
+    bool returnLive = false;
     uint64_t lastTapAttempt = 0;
     uint64_t lastChannelAttempt = 0;
     uint64_t lastReturnAttempt = 0;
@@ -134,7 +75,7 @@ struct Core::Impl
     bool tapPrompted = false;
     int lastMicRaw = -1;
 
-    wng::ControlBlock* ctl() const { return control.block; }
+    wng::ControlBlock* ctl() const { return control.block(); }
 
     void publish(wng::State state, wng::Fault fault)
     {
@@ -181,6 +122,7 @@ struct Core::Impl
 
     wng::CaptureMode mode() const
     {
+        if (! captureLive) return wng::CaptureMode::Off;
         const auto raw = ctl()->mode.load(std::memory_order_relaxed);
         return raw <= 3 ? static_cast<wng::CaptureMode>(raw) : wng::CaptureMode::Off;
     }
@@ -220,7 +162,9 @@ struct Core::Impl
             return;
         }
 
-        const uint32_t object = processObjectForPID(pid);
+        const auto seq = c->captureSeq.load(std::memory_order_acquire);
+        const uint32_t object = verifiedProcessObject(pid, c->appBundleID.get(), c->appObjectID.load());
+        if (seq != c->captureSeq.load(std::memory_order_acquire)) return;
 
         if (object == 0)
         {
@@ -239,7 +183,7 @@ struct Core::Impl
         const bool hostRateUnchanged = hostRate == 0 || hostRate == appliedCaptureHostRate
                                        || appliedCaptureHostRate == 0;
 
-        if (tap && appliedObjectID == object && appliedPID == pid && hostRateUnchanged)
+        if (tap && tap->isRunning() && appliedObjectID == object && appliedPID == pid && hostRateUnchanged)
         {
             publishSource(c->tapState, c->tapFault, wng::State::Running, wng::Fault::None);
             return;
@@ -251,11 +195,17 @@ struct Core::Impl
 
         auto candidate = std::make_unique<ProcessTap>();
         std::string error;
-        const std::string name = c->appName[0] != '\0' ? std::string(c->appName) : "App";
+        const auto selected = c->appName.get();
+        const auto name = selected.empty() ? std::string("App") : selected;
 
         if (! candidate->start(object, tapRing, name, error))
         {
             NSLog(@"wannengya: tap failed: %s", error.c_str());
+            if (error == "unsupported sample rate")
+            {
+                publishSource(c->tapState, c->tapFault, wng::State::Denied, wng::Fault::Unsupported);
+                return;
+            }
             const bool gone = error.find("object") != std::string::npos;
             publishSource(c->tapState, c->tapFault,
                           gone ? wng::State::Waiting : wng::State::Error,
@@ -267,7 +217,6 @@ struct Core::Impl
         appliedObjectID = object;
         appliedPID = pid;
         appliedCaptureHostRate = hostRate;
-        appliedCaptureRate = static_cast<uint32_t>(std::llround(tap->sampleRate()));
         publishSource(c->tapState, c->tapFault, wng::State::Running, wng::Fault::None);
         NSLog(@"wannengya: tapping %s (pid %d, %u ch @ %.0f Hz)", name.c_str(), (int) pid,
               tap->tapChannels(), tap->sampleRate());
@@ -282,7 +231,7 @@ struct Core::Impl
                                                                         : wng::kDefaultCapturePair;
         const uint32_t hostRate = c->hostRate.load(std::memory_order_relaxed);
 
-        if (! wantChannel || pair < 0 || pair >= wng::kDevicePairs)
+        if (! wantChannel || ! wng::supportedRate(hostRate) || pair < 0 || pair >= wng::kDevicePairs)
         {
             channelReader.reset();
             appliedCapturePair = -1;
@@ -290,11 +239,7 @@ struct Core::Impl
             return;
         }
 
-        const bool rateMatches = hostRate == 0
-                                 || (channelReader != nullptr
-                                     && std::abs(channelReader->sampleRate() - hostRate) <= 0.5);
-
-        if (channelReader && appliedCapturePair == pair && rateMatches)
+        if (channelReader && appliedCapturePair == pair && hostRate == channelHostRate)
         {
             publishSource(c->channelState, c->channelFault, wng::State::Running, wng::Fault::None);
             return;
@@ -331,6 +276,7 @@ struct Core::Impl
         }
 
         channelReader = std::move(candidate);
+        channelHostRate = hostRate;
         appliedCapturePair = pair;
         publishSource(c->channelState, c->channelFault, wng::State::Running, wng::Fault::None);
         NSLog(@"wannengya: reading %s", name.c_str());
@@ -344,7 +290,7 @@ struct Core::Impl
                                                                         : wng::kDefaultReturnPair;
         const uint32_t hostRate = c->returnHostRate.load(std::memory_order_relaxed);
 
-        if (pair < 0 || pair >= wng::kDevicePairs)
+        if (! returnLive || ! wng::supportedRate(hostRate) || pair < 0 || pair >= wng::kDevicePairs)
         {
             returnPlayer.reset();
             appliedReturnPair = -1;
@@ -367,25 +313,7 @@ struct Core::Impl
             return;
         }
 
-        const bool rateMatches = hostRate == 0
-                                 || (returnPlayer != nullptr
-                                     && std::abs(returnPlayer->sampleRate() - hostRate) <= 0.5);
-
-        // Only run the virtual output while a Return plug-in is actually alive.
-        // The control block survives the DAW, so without this check a beat left
-        // behind by a previous session would restart the player every two
-        // seconds and tear it down again on the next tick.
-        const uint64_t beat = c->returnHeartbeat.load(std::memory_order_acquire);
-
-        if (beat == 0 || wng::nowNs() - beat > kPluginTimeout)
-        {
-            returnPlayer.reset();
-            appliedReturnPair = -1;
-            publishSource(c->returnState, c->returnFault, wng::State::Stopped, wng::Fault::None);
-            return;
-        }
-
-        if (returnPlayer && appliedReturnPair == pair && rateMatches)
+        if (returnPlayer && appliedReturnPair == pair && hostRate == returnHostRate)
         {
             publishSource(c->returnState, c->returnFault, wng::State::Running, wng::Fault::None);
             return;
@@ -410,6 +338,7 @@ struct Core::Impl
         }
 
         returnPlayer = std::move(candidate);
+        returnHostRate = hostRate;
         appliedReturnPair = pair;
         publishSource(c->returnState, c->returnFault, wng::State::Running, wng::Fault::None);
         NSLog(@"wannengya: DAW mix -> %s", wng::kPairName[pair]);
@@ -421,17 +350,18 @@ struct Core::Impl
 
         if (tapRing.isOpen())
         {
-            c->tapPeak.store(tapRing.header()->peak.load(std::memory_order_relaxed),
+            c->tapGain.store(tap ? tap->gain() : 1.f);
+            c->tapPeak.store(tap ? tapRing.header()->peak.load(std::memory_order_relaxed) : 0.f,
                              std::memory_order_relaxed);
             c->tapRate.store(tapRing.sampleRate(), std::memory_order_relaxed);
         }
 
         if (returnRing.isOpen())
-            c->returnPeak.store(returnRing.header()->peak.load(std::memory_order_relaxed),
+            c->returnPeak.store(returnPlayer ? returnRing.header()->peak.load(std::memory_order_relaxed) : 0.f,
                                 std::memory_order_relaxed);
 
         if (auto* h = channelRing.header())
-            c->channelPeak.store(h->peak.load(std::memory_order_relaxed),
+            c->channelPeak.store(channelReader ? h->peak.load(std::memory_order_relaxed) : 0.f,
                                  std::memory_order_relaxed);
 
         c->returnActive.store(returnPlayer && returnPlayer->isRunning() ? 1u : 0u,
@@ -475,6 +405,8 @@ struct Core::Impl
             overall = wng::State::Waiting;
         }
 
+        for (auto raw : { c->tapFault.load(), c->channelFault.load(), c->returnFault.load() })
+            if (raw) { fault = static_cast<wng::Fault>(raw); break; }
         c->state.store(static_cast<uint32_t>(overall), std::memory_order_release);
         c->fault.store(static_cast<uint32_t>(fault), std::memory_order_release);
     }
@@ -490,31 +422,12 @@ struct Core::Impl
 
         const uint64_t now = wng::nowNs();
 
-        // A crashed or unloaded plug-in must not leave an App muted. Five
-        // seconds is well beyond the plug-in's 200 ms timer.
-        const uint64_t captureBeat = c->captureHeartbeat.load(std::memory_order_acquire);
-
-        if (captureBeat != 0 && now - captureBeat > 5'000'000'000ull
-            && (mode() != wng::CaptureMode::Off || tap != nullptr || channelReader != nullptr))
-        {
-            NSLog(@"wannengya: capture plug-in stopped; releasing sources");
-            c->mode.store(static_cast<uint32_t>(wng::CaptureMode::Off), std::memory_order_relaxed);
-            c->appPID.store(-1, std::memory_order_relaxed);
-            c->captureSeq.fetch_add(1, std::memory_order_release);
-            tap.reset();
-            channelReader.reset();
-        }
-
-        const uint64_t returnBeat = c->returnHeartbeat.load(std::memory_order_acquire);
-        const bool returnPluginLive = returnBeat != 0 && now - returnBeat <= kPluginTimeout;
-
-        if (! returnPluginLive && returnPlayer != nullptr)
-        {
-            NSLog(@"wannengya: return plug-in stopped; releasing the virtual microphone");
-            returnPlayer.reset();
-            appliedReturnPair = -1;
-            publishSource(c->returnState, c->returnFault, wng::State::Stopped, wng::Fault::None);
-        }
+        // Expire the physical routes, never overwrite the DAW's selection.
+        // A resumed timer can then restore the route even if no UI is open.
+        const bool wasCapturing = captureLive;
+        const bool wasReturning = returnLive;
+        captureLive = wng::liveBeat(c->captureHeartbeat.load(), now);
+        returnLive = wng::liveBeat(c->returnHeartbeat.load(), now);
 
         // Permissions: cheap to read, but TCC can block while a prompt is
         // pending, so poll at most once per second.
@@ -541,10 +454,9 @@ struct Core::Impl
             {
                 micPrompted = true;
                 NSLog(@"wannengya: asking for microphone access");
-                requestMicrophonePermission([this](bool granted)
+                requestMicrophonePermission([](bool granted)
                 {
                     NSLog(@"wannengya: microphone access %s", granted ? "granted" : "denied");
-                    lastPermissionCheck = 0;
                 });
             }
 
@@ -554,10 +466,9 @@ struct Core::Impl
             {
                 tapPrompted = true;
                 NSLog(@"wannengya: asking for system audio recording access");
-                requestAudioCapturePermission([this](bool granted)
+                requestAudioCapturePermission([](bool granted)
                 {
                     NSLog(@"wannengya: system audio recording %s", granted ? "granted" : "denied");
-                    lastPermissionCheck = 0;
                 });
             }
 
@@ -573,54 +484,70 @@ struct Core::Impl
 
         const uint32_t captureSeq = c->captureSeq.load(std::memory_order_acquire);
 
-        if (captureSeq != appliedCaptureSeq)
-        {
-            appliedCaptureSeq = captureSeq;
-            applyTap();
-            applyChannel();
-            applyReturn();
-        }
-
         const uint32_t returnSeq = c->returnSeq.load(std::memory_order_acquire);
-
-        if (returnSeq != appliedReturnSeq)
-        {
-            appliedReturnSeq = returnSeq;
-            applyReturn();
-        }
-
-        // Retry a source that is not running, but never more often than every
-        // two seconds: each attempt creates and destroys an aggregate device.
-        const bool wantTap = mode() == wng::CaptureMode::App || mode() == wng::CaptureMode::Both;
-        const bool wantChannel = mode() == wng::CaptureMode::Channel || mode() == wng::CaptureMode::Both;
-
-        if (wantTap && ! tap && now - lastTapAttempt > kRetryInterval)
-            applyTap();
-
-        if (wantChannel && ! channelReader && now - lastChannelAttempt > kRetryInterval)
-            applyChannel();
-
-        if (! returnPlayer && returnPluginLive && now - lastReturnAttempt > kRetryInterval)
-            applyReturn();
-
-        // Every second, re-check the running sources against the host rate.
-        // The HAL applies sample-rate changes asynchronously, so a source that
-        // was started right after a switch may still carry the old rate; with
-        // no periodic pass it would stay stale until the next selection change.
-        if (now - lastRateCheck > 1'000'000'000ull)
+        const bool captureChanged = captureSeq != appliedCaptureSeq || captureLive != wasCapturing;
+        const bool returnChanged = returnSeq != appliedReturnSeq || returnLive != wasReturning;
+        const bool check = now - lastRateCheck >= 1'000'000'000ull;
+        if (check)
         {
             lastRateCheck = now;
-
             if (tap)
             {
                 tap->refreshGain();
                 tap->refreshFormat();
             }
+            if (channelReader && ! channelReader->healthy())
+            {
+                channelReader.reset();
+                lastChannelAttempt = 0;
+            }
+            if (returnPlayer && ! returnPlayer->healthy())
+            {
+                returnPlayer.reset();
+                lastReturnAttempt = 0;
+            }
+        }
 
+        if (captureChanged)
+        {
+            c->captureApplied.store(0);
+            // Close any feedback path before opening the corresponding input.
+            if (returnPlayer && (mode() == wng::CaptureMode::Channel || mode() == wng::CaptureMode::Both)
+                && appliedReturnPair == c->capturePair.load())
+                returnPlayer.reset();
+        }
+        if (returnChanged)
+        {
+            c->returnApplied.store(0);
+            returnPlayer.reset();
+        }
+        const auto due = [now](uint64_t last) { return now >= last && now - last >= kRetryInterval; };
+        if (captureChanged || (tap ? check : (captureLive && due(lastTapAttempt))))
+        {
+            lastTapAttempt = now;
             applyTap();
+        }
+        if (captureChanged || (channelReader ? check : (captureLive && due(lastChannelAttempt))))
+        {
+            lastChannelAttempt = now;
             applyChannel();
+        }
+        if (captureChanged || returnChanged || (returnPlayer ? check : (returnLive && due(lastReturnAttempt))))
+        {
+            lastReturnAttempt = now;
             applyReturn();
         }
+        appliedCaptureSeq = captureSeq;
+        appliedReturnSeq = returnSeq;
+        if (captureChanged)
+        {
+            // Also invalidate local filter history on immediate owner changes
+            // where the device and its IOProc could be reused.
+            if (tap) tapRing.beginSession();
+            if (channelReader) channelRing.beginSession();
+        }
+        c->captureApplied.store(captureLive ? captureSeq : 0, std::memory_order_release);
+        c->returnApplied.store(returnPlayer ? returnSeq : 0, std::memory_order_release);
 
         updatePeaks();
         updateOverall();
@@ -646,34 +573,25 @@ bool Core::open()
     if (! impl->openRings())
         return false;
 
-    // Defaults: capture pair 3/4, return pair 1/2, off until the plug-in says
-    // otherwise. Sequenced so a plug-in that is already running is not
-    // overwritten.
-    if (c->captureSeq.load(std::memory_order_acquire) == 0)
-    {
-        c->mode.store(static_cast<uint32_t>(wng::CaptureMode::Off), std::memory_order_relaxed);
-        c->capturePair.store(wng::kDefaultCapturePair, std::memory_order_relaxed);
-        c->captureSeq.store(1, std::memory_order_release);
-    }
-
-    if (c->returnSeq.load(std::memory_order_acquire) == 0)
-    {
-        c->returnPair.store(wng::kDefaultReturnPair, std::memory_order_relaxed);
-        c->returnSeq.store(1, std::memory_order_release);
-    }
-
-    impl->appliedCaptureSeq = c->captureSeq.load(std::memory_order_acquire);
-    impl->appliedReturnSeq = c->returnSeq.load(std::memory_order_acquire);
-
-    impl->applyTap();
-    impl->applyChannel();
-    impl->applyReturn();
-    impl->updateOverall();
+    // Called both on startup and when coreaudiod invalidates every IOProc.
+    c->captureApplied.store(0);
+    c->returnApplied.store(0);
+    impl->tap.reset();
+    impl->channelReader.reset();
+    impl->returnPlayer.reset();
+    impl->tapRing.setActive(false);
+    impl->channelRing.setActive(false);
+    impl->returnRing.setActive(false);
+    impl->captureLive = impl->returnLive = false;
+    impl->appliedCaptureSeq = ~c->captureSeq.load();
+    impl->appliedReturnSeq = ~c->returnSeq.load();
+    impl->tick();
     return true;
 }
 
 void Core::tick()
 {
+    if (! impl->ctl()) { open(); return; }
     impl->tick();
 }
 

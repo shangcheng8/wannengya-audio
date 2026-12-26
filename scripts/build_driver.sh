@@ -3,11 +3,11 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
-OUT="$PWD/build/drivers"
+OUT="${BUILD:-build}/drivers"
 PLIST="$PWD/driver/Info.plist"
 IDENTITY="${CODESIGN_IDENTITY:-MacLoopback Dev}"
 
-rm -rf "$OUT"
+rm -rf "$OUT/Wannengya.driver"
 mkdir -p "$OUT/Wannengya.driver/Contents/MacOS" "$OUT/Wannengya.driver/Contents/Resources"
 
 clang++ -bundle -std=c++17 -O2 \
@@ -26,7 +26,8 @@ if security find-identity -v -p codesigning 2>/dev/null | grep -F "\"$IDENTITY\"
     codesign --force --deep --sign "$IDENTITY" "$OUT/Wannengya.driver"
     echo "signed with '$IDENTITY'"
 else
-    echo "warning: signing identity '$IDENTITY' not found; leaving unsigned" >&2
+    echo "signing driver ad hoc" >&2
+    codesign --force --deep --sign - "$OUT/Wannengya.driver"
 fi
 
 echo "driver bundle: $OUT/Wannengya.driver"

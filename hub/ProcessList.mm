@@ -56,37 +56,6 @@ std::string readBundleID(uint32_t object)
     return result;
 }
 
-std::vector<uint8_t> iconForProcess(pid_t pid)
-{
-    NSRunningApplication* application = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-
-    if (application == nil || application.icon == nil)
-        return {};
-
-    const NSInteger size = 32;
-    NSImage* resized = [[NSImage alloc] initWithSize:NSMakeSize(size, size)];
-    [resized lockFocus];
-    [application.icon drawInRect:NSMakeRect(0, 0, size, size)
-                        fromRect:NSZeroRect
-                       operation:NSCompositingOperationCopy
-                        fraction:1.0];
-    [resized unlockFocus];
-
-    NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithData:[resized TIFFRepresentation]];
-
-    if (rep == nil)
-        return {};
-
-    NSData* png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-
-    if (png == nil || png.length == 0)
-        return {};
-
-    std::vector<uint8_t> bytes(static_cast<size_t>(png.length));
-    std::memcpy(bytes.data(), png.bytes, bytes.size());
-    return bytes;
-}
-
 bool readUInt32(AudioObjectID object, AudioObjectPropertySelector selector, UInt32& value)
 {
     AudioObjectPropertyAddress address {
@@ -127,7 +96,7 @@ std::vector<AudioObjectID> processObjects()
 
 } // namespace
 
-std::vector<AudioProcessInfo> listAudioProcesses(bool includeIcons)
+std::vector<AudioProcessInfo> listAudioProcesses()
 {
     std::vector<AudioProcessInfo> result;
     const pid_t ownPID = getpid();
@@ -176,9 +145,6 @@ std::vector<AudioProcessInfo> listAudioProcesses(bool includeIcons)
             if (application != nil)
             {
                 info.name = toString(application.localizedName);
-
-                if (includeIcons)
-                    info.iconPNG = iconForProcess(pid);
 
                 regular = application.activationPolicy == NSApplicationActivationPolicyRegular;
             }
@@ -237,6 +203,16 @@ uint32_t processObjectForPID(int32_t pid)
     }
 
     return 0;
+}
+
+uint32_t verifiedProcessObject(int32_t pid, const std::string& bundleID, uint32_t selectedObject)
+{
+    const auto object = processObjectForPID(pid);
+    if (! object) return 0;
+    // Processes without a stable bundle ID may only use the exact audio
+    // object picked in this session. Never follow a recycled PID.
+    if (bundleID.empty()) return object == selectedObject ? object : 0;
+    return readBundleID(object) == bundleID ? object : 0;
 }
 
 uint32_t stereoPairsForProcess(uint32_t objectID)

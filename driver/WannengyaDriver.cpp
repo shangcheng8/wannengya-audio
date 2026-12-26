@@ -52,7 +52,7 @@ static constexpr uint32_t kRingFrames = 16384;
 // frame IO sizes, large enough that the HAL is not calling us constantly.
 static constexpr uint32_t kZeroPeriod = 1024;
 
-static constexpr Float64 kSampleRates[] = { 32000.0, 44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0 };
+static constexpr Float64 kSampleRates[] = { 44100.0, 48000.0 };
 static constexpr UInt32  kSampleRateCount = sizeof(kSampleRates) / sizeof(kSampleRates[0]);
 
 static const char* const kDeviceUIDBase[WNG_DEVICE_COUNT] = {
@@ -146,6 +146,31 @@ struct LoopRing
         if (storage == nullptr || src == nullptr || frames == 0)
             return;
 
+        if (sampleTime < 0)
+        {
+            if (sampleTime <= -static_cast<int64_t>(frames))
+                return;
+            const auto skip = static_cast<uint32_t>(-sampleTime);
+            src += skip * 2;
+            frames -= skip;
+            sampleTime = 0;
+        }
+
+        // A hole in the timeline must never replay samples from the previous lap.
+        const int64_t head = writtenHead.load(std::memory_order_relaxed);
+        if (sampleTime < head || sampleTime - head >= kRingFrames)
+        {
+            writtenTail.store(sampleTime, std::memory_order_release);
+        }
+        else if (sampleTime > head)
+        {
+            const auto gap = static_cast<uint32_t>(sampleTime - head);
+            const auto offset = static_cast<uint32_t>(head % kRingFrames);
+            const auto firstGap = std::min(gap, kRingFrames - offset);
+            std::fill_n(storage + offset * 2, firstGap * 2, 0.0f);
+            std::fill_n(storage, (gap - firstGap) * 2, 0.0f);
+        }
+
         const uint32_t start = static_cast<uint32_t>(sampleTime % kRingFrames);
         const uint32_t first = std::min(frames, kRingFrames - start);
 
@@ -214,7 +239,6 @@ struct DeviceState
     uint64_t timelineSeed = 1;
 
     LoopRing ring;
-    float* scratch = nullptr;           // 16384 * 2, used to interleave into a copy
 };
 
 static UInt32 gPlugInRefCount = 0;
@@ -494,9 +518,11 @@ static OSStatus wng_PerformDeviceConfigurationChange(AudioServerPlugInDriverRef 
     auto& state = gDevices[deviceIndex(device)];
 
     pthread_mutex_lock(&gStateMutex);
+    os_unfair_lock_lock(&gIOLock);
     state.format = *newFormat;
     updateTicksPerFrame(state);
     resetTimeline(state);
+    os_unfair_lock_unlock(&gIOLock);
     pthread_mutex_unlock(&gStateMutex);
 
     // Tell the clients the change actually landed. Without this a host that
@@ -520,11 +546,12 @@ static OSStatus wng_PerformDeviceConfigurationChange(AudioServerPlugInDriverRef 
 }
 
 static OSStatus wng_AbortDeviceConfigurationChange(AudioServerPlugInDriverRef driver, AudioObjectID device,
-                                                    UInt64, void*)
+                                                    UInt64 action, void* info)
 {
     if (driver != gDriverRef || ! isDevice(device))
         return kAudioHardwareBadObjectError;
 
+    if (action == kChangeRequest_SampleRate) free(info);
     return kAudioHardwareNoError;
 }
 
@@ -1297,12 +1324,15 @@ static OSStatus wng_SetPropertyData(AudioServerPlugInDriverRef driver, AudioObje
         if (format == NULL)
             return kAudioHardwareUnspecifiedError;
 
+        pthread_mutex_lock(&gStateMutex);
         memcpy(format, &gDevices[deviceIndex(object)].format, sizeof(AudioStreamBasicDescription));
+        pthread_mutex_unlock(&gStateMutex);
         format->mSampleRate = requested;
 
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            if (gHost != NULL)
-                gHost->RequestDeviceConfigurationChange(gHost, object, kChangeRequest_SampleRate, format);
+            if (gHost == NULL || gHost->RequestDeviceConfigurationChange(
+                    gHost, object, kChangeRequest_SampleRate, format) != noErr)
+                free(format);
         });
 
         return kAudioHardwareNoError;
@@ -1400,16 +1430,9 @@ static OSStatus wng_StartIO(AudioServerPlugInDriverRef driver, AudioObjectID dev
             return kAudioHardwareUnspecifiedError;
         }
 
-        if (state.scratch == nullptr)
-            state.scratch = static_cast<float*>(calloc(static_cast<size_t>(kRingFrames) * 2, sizeof(float)));
-
-        // The first writer may land anywhere in the timeline; start reading
-        // from zero so early reads are silence rather than stale memory.
-        state.ring.clear();
-        state.numberTimeStamps = 0;
-        state.anchorTicks = 0.0;
-        state.anchorHostTime = mach_absolute_time();
-        state.timelineSeed += 1;
+        os_unfair_lock_lock(&gIOLock);
+        resetTimeline(state);
+        os_unfair_lock_unlock(&gIOLock);
 
         state.ioIsRunning = 1;
     }

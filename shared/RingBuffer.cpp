@@ -35,27 +35,13 @@ bool RingBuffer::create(const std::string& name, uint32_t sampleRate, uint32_t c
     // must not truncate it, we map it instead.
     int fd = ::shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd < 0)
-    {
-        fd = ::shm_open(name.c_str(), O_RDWR, 0600);
-        if (fd < 0)
-            return false;
-    }
-
-    ::fchmod(fd, 0600);
-
-    struct stat st {};
-    if (::fstat(fd, &st) != 0)
-    {
-        ::close(fd);
-        return false;
-    }
+        return open(name);
 
     const size_t size = ringSize(capacityFrames);
-    const bool fresh = static_cast<size_t>(st.st_size) != size;
-
-    if (fresh && ::ftruncate(fd, static_cast<off_t>(size)) != 0)
+    if (::ftruncate(fd, static_cast<off_t>(size)) != 0)
     {
         ::close(fd);
+        unlink(name);
         return false;
     }
 
@@ -69,22 +55,12 @@ bool RingBuffer::create(const std::string& name, uint32_t sampleRate, uint32_t c
     map(base, size, fd);
     fd_ = fd;
 
-    const bool valid = ! fresh
-                       && header_->magic.load(std::memory_order_acquire) == kRingMagic
-                       && header_->version.load(std::memory_order_relaxed) == kRingVersion
-                       && header_->capacityFrames.load(std::memory_order_relaxed) == capacityFrames;
-
-    if (! valid)
-    {
-        new (header_) RingHeader();
-        header_->version.store(kRingVersion, std::memory_order_relaxed);
-        header_->channels.store(kChannels, std::memory_order_relaxed);
-        header_->capacityFrames.store(capacityFrames, std::memory_order_relaxed);
-        header_->magic.store(kRingMagic, std::memory_order_release);
-    }
-
+    new (header_) RingHeader();
+    header_->version.store(kRingVersion, std::memory_order_relaxed);
+    header_->channels.store(kChannels, std::memory_order_relaxed);
+    header_->capacityFrames.store(capacityFrames, std::memory_order_relaxed);
     header_->sampleRate.store(sampleRate, std::memory_order_relaxed);
-    header_->active.store(0, std::memory_order_release);
+    header_->magic.store(kRingMagic, std::memory_order_release);
 
     return true;
 }
@@ -213,14 +189,31 @@ void RingBuffer::setSourceName(const std::string& name)
                 std::min(name.size(), sizeof(header_->sourceName) - 1));
 }
 
+void RingBuffer::discardPending() noexcept
+{
+    if (header_)
+        header_->readFrames.store(header_->writeFrames.load(std::memory_order_acquire),
+                                  std::memory_order_release);
+}
+
+void RingBuffer::beginSession() noexcept
+{
+    // Keep cursors monotonic. Only the consumer may move readFrames.
+    if (header_)
+    {
+        header_->sessionStart.store(header_->writeFrames.load(std::memory_order_acquire),
+                                    std::memory_order_relaxed);
+        header_->generation.fetch_add(1, std::memory_order_release);
+    }
+}
+
 void RingBuffer::resetForProducer(uint32_t sampleRate, const std::string& sourceName)
 {
     if (header_ == nullptr)
         return;
 
     header_->active.store(0, std::memory_order_release);
-    header_->writeFrames.store(0, std::memory_order_relaxed);
-    header_->readFrames.store(0, std::memory_order_relaxed);
+    beginSession();
     header_->overruns.store(0, std::memory_order_relaxed);
     header_->underruns.store(0, std::memory_order_relaxed);
     header_->peak.store(0.0f, std::memory_order_relaxed);

@@ -52,6 +52,12 @@ int main(int argc, char** argv)
     }
 
     auto* c = mapping.block();
+    wng::Endpoint endpoint;
+    if (! endpoint.claim(c->returnOwner, nowNs()))
+    {
+        std::fprintf(stderr, "Another Return instance is active.\n");
+        return 1;
+    }
     const uint64_t age = c->returnHeartbeat.load() == 0 ? 0 : nowNs() - c->returnHeartbeat.load();
 
     std::printf("start: returnState=%s staleBeatAgeMs=%llu\n",
@@ -65,6 +71,7 @@ int main(int argc, char** argv)
 
     for (int i = 0; i < beatingSeconds * 5; ++i)
     {
+        if (! endpoint.claim(c->returnOwner, nowNs())) return 1;
         c->returnHeartbeat.store(nowNs(), std::memory_order_release);
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
@@ -81,5 +88,6 @@ int main(int argc, char** argv)
         std::printf("silent: returnState=%s\n", stateName(c->returnState.load()));
     }
 
+    endpoint.release(c->returnOwner);
     return 0;
 }

@@ -9,20 +9,21 @@ p, li { line-height: 1.55; }
   <li><code>/Library/Audio/Plug-Ins/VST3/wannengya Capture.vst3</code> — 采集</li>
   <li><code>/Library/Audio/Plug-Ins/VST3/wannengya Return.vst3</code> — 回传</li>
   <li><code>/Applications/wannengya Agent.app</code> — 后台服务</li>
+  <li>两款插件的 AU 版本安装到 <code>/Library/Audio/Plug-Ins/Components/</code></li>
 </ul>
 
 <h3>装完之后</h3>
 <ol>
   <li>系统设置 → 声音，应能看到 <b>wannengya 1/2 … 7/8</b>。</li>
   <li>如果看不到，打开终端执行：
-      <code>sh scripts/doctor.sh</code>（安装目录下），它会指出是哪一步没生效。</li>
+      <code>sh scripts/doctor.sh</code>（源码目录下），它会指出是哪一步没生效。</li>
   <li>在 Studio One 里插上 <b>万能鸭录音机架 Capture</b>，第一次选择 App 时会请求
       「屏幕与系统音频录制」权限（仅 macOS 14.2+；更早的系统上应用下拉框是灰的，
       请改用虚拟通道）。</li>
 </ol>
 
 <h3>卸载</h3>
-<p>删除上面四个路径，然后重启音频服务即可。或运行安装目录下的
+<p>关闭 DAW，在新版源码目录中先用 <code>sh scripts/uninstall.sh --dry-run</code> 预览，再运行
 <code>sudo sh scripts/uninstall.sh</code>。</p>
 
 <h3>许可与源码</h3>
@@ -31,6 +32,6 @@ p, li { line-height: 1.55; }
 <p>安装包里也带了两份文件，装好后位于
 <code>/Applications/wannengya Agent.app/Contents/Resources/</code> 下的
 <code>LICENSE</code> 与 <code>THIRD-PARTY-NOTICES.md</code>。</p>
-<p>程序不发起任何网络连接，也不收集遥测；卸载时系统权限记录会一并清除。
+<p>程序不发起网络连接，也不收集遥测。卸载后可在系统设置中撤销权限。
 VST is a trademark of Steinberg Media Technologies GmbH。</p>
 </body></html>

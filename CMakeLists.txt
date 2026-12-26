@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(WannengyaAudio VERSION 1.0.8 LANGUAGES C CXX OBJC OBJCXX)
+project(WannengyaAudio VERSION 1.0.9 LANGUAGES C CXX OBJC OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,7 +23,11 @@ else()
     FetchContent_MakeAvailable(JUCE)
 endif()
 
-option(WNG_SKIP_PLUGIN_COPY "Do not install VST3 bundles into ~/Library" OFF)
+option(WNG_SKIP_PLUGIN_COPY "Skip installation of AU and VST3 bundles into ~/Library" OFF)
+set(WNG_COPY_PLUGINS ON)
+if(WNG_SKIP_PLUGIN_COPY)
+    set(WNG_COPY_PLUGINS OFF)
+endif()
 
 set(WNG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
 
@@ -89,8 +93,8 @@ set_target_properties(WannengyaAgent PROPERTIES
     OUTPUT_NAME "wannengya Agent"
     MACOSX_BUNDLE_BUNDLE_NAME "万能鸭录音机架"
     MACOSX_BUNDLE_GUI_IDENTIFIER "com.wannengya.agent"
-    MACOSX_BUNDLE_BUNDLE_VERSION "1.0.8"
-    MACOSX_BUNDLE_SHORT_VERSION_STRING "1.0.8"
+    MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/agent"
 )
 
@@ -126,7 +130,7 @@ juce_add_plugin(WannengyaCapture
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
     IS_MIDI_EFFECT FALSE
-    COPY_PLUGIN_AFTER_BUILD TRUE
+    COPY_PLUGIN_AFTER_BUILD ${WNG_COPY_PLUGINS}
     VST3_CATEGORIES Fx
 )
 
@@ -160,7 +164,7 @@ juce_add_plugin(WannengyaReturn
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
     IS_MIDI_EFFECT FALSE
-    COPY_PLUGIN_AFTER_BUILD TRUE
+    COPY_PLUGIN_AFTER_BUILD ${WNG_COPY_PLUGINS}
     VST3_CATEGORIES Fx
 )
 
@@ -182,11 +186,6 @@ target_include_directories(WannengyaReturn PRIVATE
 target_link_libraries(WannengyaReturn PRIVATE ${WNG_PLUGIN_LIBS} WngAssets)
 target_compile_definitions(WannengyaReturn PRIVATE
     JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
-
-if(WNG_SKIP_PLUGIN_COPY)
-    set_target_properties(WannengyaCapture WannengyaReturn
-        PROPERTIES JUCE_COPY_PLUGIN_AFTER_BUILD FALSE)
-endif()
 
 # -----------------------------------------------------------------------------
 # Diagnostics.
@@ -210,7 +209,7 @@ juce_add_gui_app(WannengyaPreview
     PRODUCT_NAME "wannengya Preview"
     COMPANY_NAME "wannengya"
     BUNDLE_ID "com.wannengya.preview"
-    VERSION "1.0.8"
+    VERSION "${PROJECT_VERSION}"
 )
 
 juce_generate_juce_header(WannengyaPreview)

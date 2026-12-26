@@ -4,7 +4,7 @@
 
 #include "Config.h"
 #include "Control.h"
-#include "DriftBridge.h"
+#include "RingStream.h"
 #include "RingBuffer.h"
 
 #include <atomic>
@@ -77,17 +77,16 @@ public:
     int driftPPM() const noexcept;
     uint64_t underruns() const noexcept;
 
-    uint32_t hostRate() const noexcept { return static_cast<uint32_t>(std::llround(hostRate_)); }
-    bool ringsOpen() const noexcept { return tapRing.isOpen() && channelRing.isOpen(); }
-
-    void reconnect();
+    uint32_t hostRate() const noexcept { return hostRate_.load(std::memory_order_relaxed); }
+    bool ringsOpen() const noexcept { return ready.load(std::memory_order_acquire); }
+    bool occupied() const noexcept;
 
 private:
     void timerCallback() override;
     bool openRings();
+    void maintainEndpoint();
     void publish();
     void restore();
-    void pump(bool wantApp, bool wantChannel, uint32_t frames);
     wng::ControlBlock* control() const noexcept;
 
     wng::ControlMapping mapping;
@@ -96,15 +95,17 @@ private:
 
     std::vector<float> tapScratch;
     std::vector<float> channelScratch;
-    std::vector<float> readScratch;
 
-    wng::DriftBridge tapBridge;
-    wng::DriftBridge channelBridge;
+    wng::RingStream tapStream;
+    wng::RingStream channelStream;
 
     std::atomic<float> outputPeakValue { 0.0f };
     std::atomic<uint64_t> processedFrames { 0 };
 
-    double hostRate_ = 48000.0;
+    std::atomic<uint32_t> hostRate_ { wng::kDefaultRate };
+    std::atomic<bool> ready { false };
+    std::atomic<bool> prepared { false };
+    wng::Endpoint endpoint;
 
     juce::CriticalSection stateLock;
     juce::String savedBundleID;
@@ -113,8 +114,8 @@ private:
     int savedPair = wng::kDefaultCapturePair;
     bool savedUsePair = true;
     bool restorePending = false;
-    uint64_t lastRestoreMs = 0;
-    int reconnectTicks = 0;
+    uint32_t lastRestoreMs = 0;
+    uint32_t selectedObject = 0;
     int launchTicks = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(CaptureProcessor)
